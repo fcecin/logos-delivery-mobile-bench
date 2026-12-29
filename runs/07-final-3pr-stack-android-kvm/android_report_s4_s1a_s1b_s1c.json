@@ -1,0 +1,156 @@
+[
+  {
+    "scenario": "s1a_pause_no_discv5",
+    "uid": 10195,
+    "discv5": false,
+    "pause_reply_ret": 0,
+    "race_disconnected_minus_reply_ms": -305,
+    "srv_disc_sec": 0.34,
+    "leaked_during_pause": 0,
+    "backfill_sec": 70.24,
+    "gap1_source": "history",
+    "gap2_source": "history",
+    "uid_quiet_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 0,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 0,
+      "total_bytes": 0
+    },
+    "pcap_quiet": {
+      "counts": {
+        "total": 44,
+        "service_tcp": 0,
+        "service_udp": 0,
+        "dns_one_one_one_one": 0,
+        "dns_other": 12,
+        "udp_other": 2,
+        "tcp_other": 28
+      },
+      "dns_targets": {
+        "10.0.2.3:53(www.google.com)": 3,
+        "10.0.2.3:53(mtalk.google.com)": 2,
+        "10.0.2.3:53(connectivitycheck.gstatic.com)": 2,
+        "reply:10.0.2.3:53(mtalk.google.com)": 2,
+        "reply:10.0.2.3:53(connectivitycheck.gstatic.com)": 2,
+        "reply:10.0.2.3:53(www.google.com)": 1
+      },
+      "service_endpoints": {},
+      "udp_other_top": {
+        "10.0.2.16:38667->10.0.2.2:5351": 2
+      }
+    }
+  },
+  {
+    "scenario": "s1b_pause_default_discv5",
+    "uid": 10195,
+    "discv5": null,
+    "pause_reply_ret": 0,
+    "race_disconnected_minus_reply_ms": -303,
+    "srv_disc_sec": 0.335,
+    "leaked_during_pause": 0,
+    "backfill_sec": 70.96,
+    "gap1_source": "history",
+    "gap2_source": "history",
+    "uid_quiet_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 0,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 0,
+      "total_bytes": 0
+    },
+    "pcap_quiet": {
+      "counts": {
+        "total": 7,
+        "service_tcp": 0,
+        "service_udp": 0,
+        "dns_one_one_one_one": 0,
+        "dns_other": 0,
+        "udp_other": 5,
+        "tcp_other": 0
+      },
+      "dns_targets": {},
+      "service_endpoints": {},
+      "udp_other_top": {
+        "172.217.30.46:443->10.0.2.16:57780": 3,
+        "10.0.2.16:51304->10.0.2.2:5351": 2
+      }
+    }
+  },
+  {
+    "scenario": "s1c_pause_discv5_on",
+    "uid": 10195,
+    "discv5": true,
+    "pause_reply_ret": 0,
+    "race_disconnected_minus_reply_ms": -303,
+    "srv_disc_sec": 0.334,
+    "leaked_during_pause": 0,
+    "backfill_sec": 70.98,
+    "gap1_source": "history",
+    "gap2_source": "history",
+    "uid_quiet_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 0,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 0,
+      "total_bytes": 0
+    },
+    "pcap_quiet": {
+      "counts": {
+        "total": 4,
+        "service_tcp": 0,
+        "service_udp": 0,
+        "dns_one_one_one_one": 0,
+        "dns_other": 0,
+        "udp_other": 2,
+        "tcp_other": 0
+      },
+      "dns_targets": {},
+      "service_endpoints": {},
+      "udp_other_top": {
+        "10.0.2.16:50848->10.0.2.2:5351": 2
+      }
+    }
+  },
+  {
+    "scenario": "s4_keep_receiving_heartbeat",
+    "uid": 10195,
+    "discv5": true,
+    "has_heartbeat_api": false,
+    "pause_keep_ret": 0,
+    "peers_during_keep": 1,
+    "live_rx_during_keep_ms": 20.9,
+    "live_rx_source": "live",
+    "uid_idle_45s_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 4,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 4,
+      "total_bytes": 376
+    },
+    "heartbeat_alive_ret": null,
+    "heartbeat_alive_ms": null,
+    "heartbeat_failover_ret": null,
+    "heartbeat_failover_ms": null,
+    "peers_after_idle": 1,
+    "post_idle_live_delivered": true,
+    "silent_upgrade_pause_ret": 0,
+    "peers_after_silent_upgrade": 0,
+    "leaked_after_silent_upgrade": false,
+    "wake_to_keep_pause_ret": 0,
+    "peers_after_wake_to_keep": 1,
+    "wake_live_delivered": true
+  }
+]

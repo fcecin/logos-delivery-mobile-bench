@@ -1,0 +1,31 @@
+[
+  {
+    "scenario": "s4_keep_receiving_heartbeat",
+    "uid": 10193,
+    "discv5": true,
+    "pause_keep_ret": 0,
+    "peers_during_keep": 1,
+    "live_rx_during_keep_ms": 11.2,
+    "live_rx_source": "live",
+    "uid_idle_45s_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 51,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 19,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 70,
+      "total_bytes": 5601
+    },
+    "heartbeat_alive_ret": 0,
+    "heartbeat_alive_ms": 1075.8,
+    "heartbeat_failover_ret": 0,
+    "heartbeat_failover_ms": 1068.2,
+    "peers_after_heartbeat_failover": 1,
+    "post_heartbeat_live_delivered": true,
+    "silent_upgrade_pause_ret": 0,
+    "peers_after_silent_upgrade": 1,
+    "heartbeat_while_silent_ret": 0,
+    "leaked_after_silent_upgrade": true
+  }
+]

@@ -26,6 +26,7 @@ public class ControlReceiver extends BroadcastReceiver {
         }
         final String arg = rawArg;
         final long ms = intent.getLongExtra("ms", 0L);
+        final boolean keepReceiving = intent.getIntExtra("keep", 0) != 0;
         final String logPath = context.getFilesDir().getAbsolutePath() + "/events.jsonl";
         NativeBridge.initLog(logPath);
 
@@ -53,7 +54,10 @@ public class ControlReceiver extends BroadcastReceiver {
                         res = NativeBridge.subscribe(arg != null ? arg : "/pauseresume/1/test/proto");
                         break;
                     case "pause":
-                        res = NativeBridge.pauseNode(ms);
+                        res = NativeBridge.pauseNode(ms, keepReceiving);
+                        break;
+                    case "heartbeat":
+                        res = NativeBridge.heartbeatNode();
                         break;
                     case "resume":
                         res = NativeBridge.resumeNode();

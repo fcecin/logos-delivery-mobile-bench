@@ -52,13 +52,15 @@ def adb(*args, check=True, timeout=60):
     return sh([ADB, *args], check=check, timeout=timeout)
 
 
-def send_cmd(op, arg=None, ms=None):
+def send_cmd(op, arg=None, ms=None, keep=None):
     cmd = ["shell", "am", "broadcast", "-n", f"{PKG}/.ControlReceiver", "-a", f"{PKG}.CMD", "--es", "op", op]
     if arg is not None:
         b64 = base64.b64encode(arg.encode("utf-8")).decode("ascii")
         cmd += ["--es", "arg_b64", b64]
     if ms is not None:
         cmd += ["--el", "ms", str(ms)]
+    if keep is not None:
+        cmd += ["--ei", "keep", "1" if keep else "0"]
     adb(*cmd)
 
 
@@ -550,13 +552,191 @@ def run_scenario_s3_sigstop_freeze_no_pause(svc_info, workdir, pcap_path, config
     }
 
 
+def run_scenario_s4_keep_receiving_heartbeat(svc_info, workdir, pcap_path, label="s4_keep_receiving_heartbeat",
+                                             discv5=True, config_style="nested", discv5_boot=None):
+    print(f"\n=== [{label}] pause(0, keepReceiving=true) live rx + 45s idle UID wire-silence + heartbeat + silent upgrade ===")
+    ev_path = os.path.join(workdir, f"{label}_events.jsonl")
+    remote_pcap = f"/data/local/tmp/{label}.pcap"
+    local_pcap = os.path.join(workdir, f"{label}.pcap")
+    reset_app(None)
+    uid = app_uid()
+    td = start_guest_tcpdump(remote_pcap)
+    cfg = make_edge_config(svc_info, discv5=discv5, config_style=config_style, discv5_boot=discv5_boot)
+    send_cmd("create", arg=cfg)
+    ev = wait_event_match(ev_path, lambda e: e["kind"] == "reply" and e["name"] == "create", timeout=30, desc="create reply")
+    assert ev["ret"] == 0, f"create failed: {ev}"
+    send_cmd("start")
+    ev = wait_event_match(ev_path, lambda e: e["kind"] == "reply" and e["name"] == "start", timeout=30, desc="start reply")
+    assert ev["ret"] == 0, f"start failed: {ev}"
+    send_cmd("subscribe", arg=TOPIC)
+    ev = wait_event_match(ev_path, lambda e: e["kind"] == "reply" and e["name"] == "subscribe", timeout=30, desc="subscribe reply")
+    assert ev["ret"] == 0, f"subscribe failed: {ev}"
+
+    wait_peer_count(1, timeout=30)
+    time.sleep(3.0)
+
+    # 1. Enter pause(0, keepReceiving=True)
+    pause_count_before = len([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "pause"])
+    send_cmd("pause", ms=0, keep=True)
+    pause_keep_reply = wait_for(
+        lambda: ([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "pause"][pause_count_before]
+                 if len([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "pause"]) > pause_count_before
+                 else None),
+        timeout=20, desc="pause(keepReceiving=true) reply"
+    )
+    peers_during_keep = http_json("/peers")["count"]
+    print(f"  [KEEP_RECEIVING] pause ret={pause_keep_reply['ret']}, service peers={peers_during_keep}")
+
+    # 2. Verify live Filter push message arrives immediately while paused with keepReceiving=true
+    live_keep = http_json("/publish", {"contentTopic": TOPIC, "payload": f"{label}-live-during-keep"})
+    t_pub = time.time()
+    live_rec = wait_for(
+        lambda: next((m for m in extract_received(pull_events(ev_path)) if m["msgHash"] == live_keep["msgHash"]), None),
+        timeout=15, desc="live message while paused with keepReceiving=true"
+    )
+    live_latency_ms = round((time.time() - t_pub) * 1000.0, 1)
+    print(f"  [LIVE RX OK] Delivered in {live_latency_ms} ms (source={live_rec['source']})")
+
+    # 3. 45s idle quiet window between heartbeats (no messages published!)
+    time.sleep(3.0)
+    uid_acct_reset(uid)
+    t_idle_start = time.time()
+    time.sleep(45.0)
+    t_idle_end = time.time()
+    uid_idle = uid_acct_read()
+    print(f"  [UID {uid} 45s IDLE BETWEEN HEARTBEATS] {json.dumps(uid_idle)}")
+
+    # 4. Check live delivery after 45s idle window (and optional legacy heartbeat API if compiled)
+    hb_before = len([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "heartbeat"])
+    t_hb0 = time.time()
+    send_cmd("heartbeat")
+    hb_alive_reply = wait_for(
+        lambda: ([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "heartbeat"][hb_before]
+                 if len([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "heartbeat"]) > hb_before
+                 else None),
+        timeout=25, desc="heartbeat probe reply"
+    )
+    has_heartbeat_api = not str(hb_alive_reply.get("payload", "")).startswith("not_compiled")
+    hb_alive_ms = round((time.time() - t_hb0) * 1000.0, 1) if has_heartbeat_api else None
+    hb_recover_ret = None
+    hb_recover_ms = None
+    if has_heartbeat_api:
+        print(f"  [HEARTBEAT ALIVE] ret={hb_alive_reply['ret']} in {hb_alive_ms} ms")
+        http_json("/evict_filter_subs", {})
+        hb_before2 = len([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "heartbeat"])
+        t_hb1 = time.time()
+        send_cmd("heartbeat")
+        hb_recover_reply = wait_for(
+            lambda: ([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "heartbeat"][hb_before2]
+                     if len([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "heartbeat"]) > hb_before2
+                     else None),
+            timeout=30, desc="heartbeat 404 resubscribe reply"
+        )
+        hb_recover_ret = hb_recover_reply["ret"]
+        hb_recover_ms = round((time.time() - t_hb1) * 1000.0, 1)
+    peers_after_idle = http_json("/peers")["count"]
+
+    post_idle_live_delivered = False
+    if peers_after_idle > 0:
+        post_idle = http_json("/publish", {"contentTopic": TOPIC, "payload": f"{label}-post-idle"})
+        try:
+            wait_for(
+                lambda: any(m["msgHash"] == post_idle["msgHash"] for m in extract_received(pull_events(ev_path))),
+                timeout=15, desc="live message after 45s idle window"
+            )
+            post_idle_live_delivered = True
+        except TimeoutError:
+            post_idle_live_delivered = False
+    print(f"  [POST-IDLE LIVE RX] peers={peers_after_idle}, delivered={post_idle_live_delivered}")
+
+    # 5. Upgrade pause(0, keepReceiving=true) -> pause(0, keepReceiving=false)
+    pause_count_before2 = len([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "pause"])
+    send_cmd("pause", ms=0, keep=False)
+    pause_silent_reply = wait_for(
+        lambda: ([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "pause"][pause_count_before2]
+                 if len([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "pause"]) > pause_count_before2
+                 else None),
+        timeout=20, desc="pause(keepReceiving=false) upgrade reply"
+    )
+    time.sleep(1.5)
+    peers_after_silent_upgrade = http_json("/peers")["count"]
+    silent_gap = http_json("/publish", {"contentTopic": TOPIC, "payload": f"{label}-silent-gap"})
+    time.sleep(3.0)
+    leaked_after_silent_upgrade = any(
+        m["msgHash"] == silent_gap["msgHash"] for m in extract_received(pull_events(ev_path))
+    )
+    print(f"  [SILENT UPGRADE] pause ret={pause_silent_reply['ret']}, service peers={peers_after_silent_upgrade}, "
+          f"leaked={leaked_after_silent_upgrade}")
+
+    # 6. Switch pause(0, keepReceiving=false) -> pause(0, keepReceiving=true) directly
+    pause_count_before3 = len([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "pause"])
+    send_cmd("pause", ms=0, keep=True)
+    pause_wake_keep_reply = wait_for(
+        lambda: ([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "pause"][pause_count_before3]
+                 if len([e for e in pull_events(ev_path) if e["kind"] == "reply" and e["name"] == "pause"]) > pause_count_before3
+                 else None),
+        timeout=25, desc="pause(keepReceiving=true) wake reply"
+    )
+    peers_after_wake_to_keep = http_json("/peers")["count"]
+    wake_live_delivered = False
+    if peers_after_wake_to_keep > 0:
+        wake_live = http_json("/publish", {"contentTopic": TOPIC, "payload": f"{label}-after-wake-keep"})
+        try:
+            wait_for(
+                lambda: any(m["msgHash"] == wake_live["msgHash"] for m in extract_received(pull_events(ev_path))),
+                timeout=15, desc="live message after silent->keepReceiving wake"
+            )
+            wake_live_delivered = True
+        except TimeoutError:
+            wake_live_delivered = False
+    print(f"  [SILENT -> KEEP WAKE] pause ret={pause_wake_keep_reply['ret']}, peers={peers_after_wake_to_keep}, "
+          f"wake_live_delivered={wake_live_delivered}")
+
+    # 7. Resume and confirm Store backfill of silent_gap
+    send_cmd("resume")
+    wait_event_match(ev_path, lambda e: e["kind"] == "reply" and e["name"] == "resume", timeout=30, desc="resume reply")
+    wait_for(
+        lambda: any(m["msgHash"] == silent_gap["msgHash"] for m in extract_received(pull_events(ev_path))),
+        timeout=100, poll=1.0, desc="recovery of silent-upgrade gap message"
+    )
+
+    send_cmd("stop")
+    wait_event_match(ev_path, lambda e: e["kind"] == "reply" and e["name"] == "stop", timeout=20, desc="stop")
+    send_cmd("destroy")
+    stop_guest_tcpdump(td, remote_pcap, local_pcap)
+
+    return {
+        "scenario": label,
+        "uid": uid,
+        "discv5": discv5,
+        "has_heartbeat_api": has_heartbeat_api,
+        "pause_keep_ret": pause_keep_reply["ret"],
+        "peers_during_keep": peers_during_keep,
+        "live_rx_during_keep_ms": live_latency_ms,
+        "live_rx_source": live_rec["source"],
+        "uid_idle_45s_packets": uid_idle,
+        "heartbeat_alive_ret": hb_alive_reply["ret"] if has_heartbeat_api else None,
+        "heartbeat_alive_ms": hb_alive_ms,
+        "heartbeat_failover_ret": hb_recover_ret,
+        "heartbeat_failover_ms": hb_recover_ms,
+        "peers_after_idle": peers_after_idle,
+        "post_idle_live_delivered": post_idle_live_delivered,
+        "silent_upgrade_pause_ret": pause_silent_reply["ret"],
+        "peers_after_silent_upgrade": peers_after_silent_upgrade,
+        "leaked_after_silent_upgrade": leaked_after_silent_upgrade,
+        "wake_to_keep_pause_ret": pause_wake_keep_reply["ret"],
+        "peers_after_wake_to_keep": peers_after_wake_to_keep,
+        "wake_live_delivered": wake_live_delivered,
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apk", required=True)
     ap.add_argument("--service-bin", required=True)
     ap.add_argument("--pcap", required=True)
     ap.add_argument("--workdir", required=True)
-    ap.add_argument("--config-style", choices=["nested", "flat"], default="nested")
+    ap.add_argument("--config-style", choices=["nested", "flat"], default="flat")
     ap.add_argument("--only", default="s1a,s1b,s2,s3", help="Comma-separated scenarios: s1a,s1b,s1c,s2,s3")
     ap.add_argument("--discv5-boot", default=None, help="Optional ENR URI for s1c discv5=True")
     args = ap.parse_args()
@@ -576,6 +756,7 @@ def main():
         adb("root", check=False)
         time.sleep(1.0)
         adb("wait-for-device")
+        adb("uninstall", PKG, check=False)
         adb("install", "-r", "-g", args.apk)
 
         results = []
@@ -598,6 +779,10 @@ def main():
         if "s3" in wanted:
             results.append(run_scenario_s3_sigstop_freeze_no_pause(svc_info, args.workdir, args.pcap,
                                                                    config_style=args.config_style))
+        if "s4" in wanted:
+            results.append(run_scenario_s4_keep_receiving_heartbeat(svc_info, args.workdir, args.pcap,
+                                                                    config_style=args.config_style,
+                                                                    discv5_boot=args.discv5_boot))
 
         report_name = "android_report.json" if args.only == "s1a,s1b,s2,s3" else f"android_report_{'_'.join(wanted)}.json"
         report_path = os.path.join(args.workdir, report_name)

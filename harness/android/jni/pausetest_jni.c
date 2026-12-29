@@ -269,21 +269,27 @@ Java_org_logosdelivery_pausetest_NativeBridge_subscribe(JNIEnv *env, jclass cls,
 }
 
 JNIEXPORT jstring JNICALL
-Java_org_logosdelivery_pausetest_NativeBridge_pauseNode(JNIEnv *env, jclass cls, jlong ms) {
+Java_org_logosdelivery_pausetest_NativeBridge_pauseNode(JNIEnv *env, jclass cls, jlong ms, jboolean keepReceiving) {
     (void)cls;
     pthread_mutex_lock(&g_ctx_mtx);
     LogosDeliveryCtx *ctx = g_ctx;
     pthread_mutex_unlock(&g_ctx_mtx);
     if (!ctx) return (*env)->NewStringUTF(env, "err:no_ctx");
 
-    char argbuf[64];
-    snprintf(argbuf, sizeof(argbuf), "disconnectAfterMs=%lld", (long long)ms);
+    char argbuf[96];
+    snprintf(argbuf, sizeof(argbuf), "disconnectAfterMs=%lld,keepReceiving=%d",
+             (long long)ms, keepReceiving ? 1 : 0);
     log_record("call", "pause", 0, argbuf, strlen(argbuf));
 
 #ifdef HAS_PAUSE_RESUME
     WaitBox wb;
     waitbox_init(&wb, "pause");
+#ifdef HAS_KEEP_RECEIVING
+    int rc = logosdelivery_ctx_pause(ctx, (uint32_t)ms, keepReceiving ? true : false, on_reply_cb, &wb);
+#else
+    (void)keepReceiving;
     int rc = logosdelivery_ctx_pause(ctx, (uint32_t)ms, on_reply_cb, &wb);
+#endif
     if (rc == RET_OK) waitbox_wait(&wb);
     else waitbox_finish(&wb, rc, "immediate_err", NULL);
     jstring out = (*env)->NewStringUTF(env, wb.text ? wb.text : "");
@@ -292,6 +298,30 @@ Java_org_logosdelivery_pausetest_NativeBridge_pauseNode(JNIEnv *env, jclass cls,
 #else
     log_record("reply", "pause", 1, "not_compiled_with_pause_resume", 30);
     return (*env)->NewStringUTF(env, "err:not_compiled_with_pause_resume");
+#endif
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_logosdelivery_pausetest_NativeBridge_heartbeatNode(JNIEnv *env, jclass cls) {
+    (void)cls;
+    pthread_mutex_lock(&g_ctx_mtx);
+    LogosDeliveryCtx *ctx = g_ctx;
+    pthread_mutex_unlock(&g_ctx_mtx);
+    if (!ctx) return (*env)->NewStringUTF(env, "err:no_ctx");
+
+    log_record("call", "heartbeat", 0, "", 0);
+#ifdef HAS_HEARTBEAT
+    WaitBox wb;
+    waitbox_init(&wb, "heartbeat");
+    int rc = logosdelivery_ctx_heartbeat(ctx, on_reply_cb, &wb);
+    if (rc == RET_OK) waitbox_wait(&wb);
+    else waitbox_finish(&wb, rc, "immediate_err", NULL);
+    jstring out = (*env)->NewStringUTF(env, wb.text ? wb.text : "");
+    waitbox_destroy(&wb);
+    return out;
+#else
+    log_record("reply", "heartbeat", 1, "not_compiled_with_heartbeat", 27);
+    return (*env)->NewStringUTF(env, "err:not_compiled_with_heartbeat");
 #endif
 }
 

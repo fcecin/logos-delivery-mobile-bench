@@ -1,0 +1,3490 @@
+From 4cfcf277b9eb0b3e51d5d57aa28c7f80e67dccce Mon Sep 17 00:00:00 2001
+From: Fabiana Cecin <fabiana@waku.org>
+Date: Tue, 29 Dec 2026 17:12:00 -0300
+Subject: [PATCH 3/3] feat(pause): add wire-quiet keepReceiving mode on
+ CLOCK_BOOTTIME
+
+* add keepReceiving pause mode stopping periodic loops while keeping filter live
+* ping filter peers on CLOCK_BOOTTIME over TCP and cap paused connections
+* support live transitions between silent pause and keepReceiving pause
+* add tests
+---
+ library/README.md                             |  16 +-
+ library/kernel_api/protocols/mix_api.nim      |   4 +-
+ library/logos_delivery_api/messaging_api.nim  |   8 +-
+ logos_delivery/api/logos_delivery_api.nim     |   2 +
+ logos_delivery/logos_delivery.nim             | 154 ++++-
+ logos_delivery/messaging/api/send.nim         |   2 +-
+ .../recv_service/recv_service.nim             |  70 +-
+ logos_delivery/messaging/messaging_client.nim |   1 +
+ .../messaging/messaging_client_lifecycle.nim  |  22 +
+ logos_delivery/waku/api/discovery.nim         |   6 +-
+ logos_delivery/waku/api/publish.nim           |   2 +-
+ .../waku/discovery/service_discovery.nim      |  18 +-
+ .../waku/discovery/waku_kademlia.nim          |  13 +-
+ logos_delivery/waku/factory/node_factory.nim  |  16 +-
+ logos_delivery/waku/node/boot_time_sleep.nim  |  85 +++
+ logos_delivery/waku/node/delivery_dialer.nim  |  75 +-
+ .../health_monitor/node_health_monitor.nim    |  73 +-
+ .../node/health_monitor/online_monitor.nim    |  22 +
+ .../waku/node/peer_manager/peer_manager.nim   |  13 +
+ .../waku/node/subscription_manager.nim        | 648 +++++++++++++++---
+ logos_delivery/waku/node/waku_node.nim        | 193 +++++-
+ .../waku/node/waku_node/peer_exchange.nim     |   3 +
+ logos_delivery/waku/waku.nim                  | 271 +++++++-
+ .../waku/waku_rendezvous/client.nim           |   8 +-
+ tests/api/test_api_receive.nim                | 179 ++++-
+ tests/api/test_api_subscription.nim           | 320 ++++++++-
+ tests/ffi/test_messaging_api.nim              |   9 +-
+ 27 files changed, 1975 insertions(+), 258 deletions(-)
+ create mode 100644 logos_delivery/waku/node/boot_time_sleep.nim
+
+diff --git a/library/README.md b/library/README.md
+index 69c470cf..f424ffd8 100644
+--- a/library/README.md
++++ b/library/README.md
+@@ -277,19 +277,23 @@ Tells an edge node that the app went to the background.
+ int logosdelivery_ctx_pause(
+     const LogosDeliveryCtx *ctx,
+     uint32_t disconnectAfterMs,
++    bool keepReceiving,
+     LogosDeliveryPauseReplyFn onReply,
+     void *userData
+ );
+ ```
+ 
+ **Parameters:**
+-- `disconnectAfterMs`: How long the node keeps receiving before it disconnects
++- `disconnectAfterMs`: How long the node keeps running normally before entering the requested pause mode
++- `keepReceiving`: Stay connected and subscribed to filter peers over TCP while stopping other periodic loops and pinging filter peers every 180 s
+ 
+-After `disconnectAfterMs` the node stops its libp2p transports, discovery loops, built-in on-chain RLN RPC, health monitor loops, send service, rate limit manager, and receive backfill and pruner loops so background traffic no longer wakes the device (an in-flight OS hostname lookup without explicit DNS name servers can still finish in the background). While paused, `logosdelivery_ctx_send` returns `RET_ERR` ending with `(NotConnected)`, already-queued sends continue aging against the delivery window (emitting `onMessageError` on resume if expired), and no messages are received. Content-topic subscriptions and persisted state stay intact for `logosdelivery_ctx_resume`; subscription updates made while paused defer persistence writes until `logosdelivery_ctx_resume` or `logosdelivery_ctx_stop_node` so local persistence stays quiescent while paused (those deferred updates are lost if the OS kills the app before resume or stop).
++With `keepReceiving = false`, after `disconnectAfterMs` the node stops its libp2p transports, discovery loops, built-in on-chain RLN RPC, health monitor loops, send service, rate limit manager, and receive backfill and pruner loops so background traffic no longer wakes the device (an in-flight OS hostname lookup without explicit DNS name servers can still finish in the background). While paused, `logosdelivery_ctx_send` returns `RET_ERR` ending with `(NotConnected)`, already-queued sends continue aging against the delivery window (emitting `onMessageError` on resume if expired), and no messages are received when `keepReceiving = false`. Content-topic subscriptions and persisted state stay intact for `logosdelivery_ctx_resume`; when `keepReceiving = false`, subscription updates made while paused defer persistence writes until `logosdelivery_ctx_resume` or `logosdelivery_ctx_stop_node` so local persistence stays quiescent while paused (those deferred updates are lost if the OS kills the app before resume or stop).
+ 
+-With `disconnectAfterMs = 0`, the reply callback runs after teardown completes and queued local persistence writes are flushed and checkpointed (cancelling any pending delayed pause or in-progress `logosdelivery_ctx_resume`). If flushing or checkpointing persistence fails, the callback answers `RET_ERR` while leaving the node paused so a retry of `logosdelivery_ctx_pause` with `disconnectAfterMs = 0` retries the checkpoint; if a prior queued persistence write failed on a storage job, flush continues answering `RET_ERR` until the node is stopped and restarted, while `logosdelivery_ctx_resume` and `logosdelivery_ctx_stop_node` still work. With a positive delay, the call replaces any prior pending delay timer and returns after scheduling the new timer, without interrupting an in-progress `logosdelivery_ctx_resume` until the delay expires; if flushing or checkpointing fails when the delay expires, an `onNodeError` event of kind `PauseFailed` (`details.disconnectAfterMs`) is emitted while leaving the node paused. Calling `logosdelivery_ctx_resume` before `disconnectAfterMs` elapses cancels the pending timer and leaves the node running. Calling `logosdelivery_ctx_pause` while already paused (with no resume pending and persistence already flushed) is a no-op. If a concurrent `logosdelivery_ctx_resume` or `logosdelivery_ctx_stop_node` supersedes an in-progress pause, the reply answers `RET_ERR`.
++With `keepReceiving = true`, after `disconnectAfterMs` the node migrates filter subscriptions to TCP, closes every non-filter connection, refuses new non-filter dials past 3 connections, and continues delivering live `onMessageReceived` events (and applying live `logosdelivery_ctx_subscribe` / `logosdelivery_ctx_unsubscribe` changes) while stopping 30 s filter pings, libp2p keepalive pings, DNS online probes, event-loop lag timers, AutoNAT/NAT/hole-punching/relay-reservation services, discovery loops, built-in RLN sync, send service, rate limit manager, and receive backfill and pruner timers. Filter peers are pinged every 180 s instead (below the 300 s filter subscription timeout): on Linux and Android the 180 s timer runs on `CLOCK_BOOTTIME`, which counts device suspend time without waking the device early and fires at the next wake, evicting unresponsive sockets and replacing failed filter peers at once; on iOS the node pings only while the app runs. Any filter outage gap observed before `logosdelivery_ctx_resume` is fetched from Store on resume. Calling `logosdelivery_ctx_pause` again with `keepReceiving = false` disconnects all sockets and enters silent pause; calling it with `keepReceiving = true` on a silent-paused node reconnects filter subscriptions directly into keep-receiving mode.
+ 
+-The delay runs only while the app runs. iOS suspends a backgrounded app a few seconds after its background task ends, so a longer delay never ends there and sockets stay open. On iOS, call `logosdelivery_ctx_pause` with `disconnectAfterMs = 0` inside `beginBackgroundTask`, and end the task in the reply callback.
++With `disconnectAfterMs = 0`, the reply callback runs after teardown or filter reconnection completes, in-flight operations drain, and queued local persistence writes are flushed and checkpointed (cancelling any pending delayed pause or in-progress `logosdelivery_ctx_resume`). If flushing or checkpointing persistence fails, the callback answers `RET_ERR` while leaving the node in the requested paused state so a retry of `logosdelivery_ctx_pause` with `disconnectAfterMs = 0` retries the checkpoint; if a prior queued persistence write failed on a storage job, flush continues answering `RET_ERR` until the node is stopped and restarted, while `logosdelivery_ctx_resume` and `logosdelivery_ctx_stop_node` still work. With a positive delay, the call replaces any prior pending delay timer and returns after scheduling the new timer, without interrupting an in-progress `logosdelivery_ctx_resume` until the delay expires; if the delayed transition or persistence checkpoint fails when the delay expires, an `onNodeError` event of kind `PauseFailed` (`details.disconnectAfterMs`) is emitted. Calling `logosdelivery_ctx_resume` before `disconnectAfterMs` elapses cancels the pending timer and leaves the node running. Calling `logosdelivery_ctx_pause` with the same `keepReceiving` mode while already in that paused mode (with no resume pending and persistence already flushed) is a no-op. If a concurrent `logosdelivery_ctx_resume`, `logosdelivery_ctx_stop_node`, or opposite-mode `logosdelivery_ctx_pause` supersedes an in-progress pause, the reply answers `RET_ERR`.
++
++The delay runs only while the app runs. iOS suspends a backgrounded app a few seconds after its background task ends, so a longer delay never ends there and sockets stay open. On iOS, call `logosdelivery_ctx_pause` with `disconnectAfterMs = 0` and `keepReceiving = false` inside `beginBackgroundTask`, and end the task in the reply callback.
+ 
+ Answers `RET_ERR` on a node that is not an edge node, on a kernel-only node without the messaging layer, or when the node is not started. If the optional REST server or a host-owned external RLN plugin is enabled, pause does not stop them; call `logosdelivery_ctx_stop_node` to shut down the whole node. Enabling explicit NAT mapping or an external discovery plugin can add teardown or resume latency before the reply callback runs.
+ 
+@@ -335,8 +339,8 @@ Event names: `onMessageSent`, `onMessageError`,
+ 
+ - `IpColocationLimitExceeded`: more peers share one IP than the `colocationLimit` config option
+   allows, and the node disconnected the oldest of them.
+-- `PauseFailed`: a `logosdelivery_ctx_pause` with a positive delay failed to flush or checkpoint local persistence once `disconnectAfterMs` elapsed (`details.disconnectAfterMs`).
+-  The node stays paused (dialing no peer and receiving no messages) until `logosdelivery_ctx_resume` or `logosdelivery_ctx_stop_node`, and a retry of `logosdelivery_ctx_pause` retries the flush.
++- `PauseFailed`: a `logosdelivery_ctx_pause` with a positive delay failed its delayed transition or failed to flush and checkpoint local persistence once `disconnectAfterMs` elapsed (`details.disconnectAfterMs`).
++  If flushing persistence failed, the node stays in the requested paused mode until `logosdelivery_ctx_resume` or `logosdelivery_ctx_stop_node`, and a retry of `logosdelivery_ctx_pause` retries the checkpoint; if waking from silent pause into `keepReceiving = true` failed, the node rolls back to silent pause.
+ 
+ ```json
+ {
+diff --git a/library/kernel_api/protocols/mix_api.nim b/library/kernel_api/protocols/mix_api.nim
+index 907390f3..9e29950f 100644
+--- a/library/kernel_api/protocols/mix_api.nim
++++ b/library/kernel_api/protocols/mix_api.nim
+@@ -4,7 +4,7 @@ import libp2p/[peerid, multiaddress]
+ import libp2p/crypto/[crypto, secp]
+ import libp2p_mix/[mix_protocol, mix_node, curve25519]
+ import logos_delivery, logos_delivery/waku/waku_mix
+-from logos_delivery/waku/waku import isEdgePaused
++from logos_delivery/waku/waku import isEdgePaused, isKeepReceivingPaused
+ import library/declare_lib
+ 
+ proc waku_mix_get_peer_record(
+@@ -30,7 +30,7 @@ proc waku_mix_get_peer_record(
+ proc waku_mix_add_peer(
+     self: LogosDelivery, recordJson: string
+ ): Future[Result[string, string]] {.ffi.} =
+-  if self.waku.isEdgePaused():
++  if self.waku.isEdgePaused() or self.waku.isKeepReceivingPaused():
+     return err("Mix add peer failed: node is paused")
+   let mix = self.waku.node.wakuMix
+   if mix.isNil():
+diff --git a/library/logos_delivery_api/messaging_api.nim b/library/logos_delivery_api/messaging_api.nim
+index 2238aede..eed311a4 100644
+--- a/library/logos_delivery_api/messaging_api.nim
++++ b/library/logos_delivery_api/messaging_api.nim
+@@ -33,18 +33,20 @@ proc logosdelivery_unsubscribe(
+   return ok("")
+ 
+ proc logosdelivery_pause(
+-    self: LogosDelivery, disconnectAfterMs: uint32
++    self: LogosDelivery, disconnectAfterMs: uint32, keepReceiving: bool
+ ): Future[Result[string, string]] {.ffi.} =
+   ## Pauses an edge node when the app moves to the background.
++  ## With `keepReceiving == true`, keeps filter peers subscribed over TCP.
++  ## Pings filter peers every 180 s on `CLOCK_BOOTTIME` while other loops stop.
+   ## With `disconnectAfterMs == 0`, waits for teardown, drain, and flush.
+   ## A flush failure returns an error while leaving the node paused.
+   ## With a positive delay, schedules teardown and replies right away.
+-  ## A delayed flush failure emits `onNodeError` of kind `PauseFailed`.
++  ## A delayed transition or flush failure emits `onNodeError` of kind `PauseFailed`.
+   ## Returns an error on a non-edge, kernel-only, or stopped node, or if superseded.
+   requireMessaging(self, "Pause"):
+     return err(errMsg)
+ 
+-  (await self.pause(chronos.milliseconds(int64(disconnectAfterMs)))).isOkOr:
++  (await self.pause(chronos.milliseconds(int64(disconnectAfterMs)), keepReceiving)).isOkOr:
+     return err("Pause failed: " & error)
+ 
+   return ok("")
+diff --git a/logos_delivery/api/logos_delivery_api.nim b/logos_delivery/api/logos_delivery_api.nim
+index 03005689..afc47827 100644
+--- a/logos_delivery/api/logos_delivery_api.nim
++++ b/logos_delivery/api/logos_delivery_api.nim
+@@ -9,6 +9,8 @@ type LogosDeliveryApi* = concept ld
+   start(ld) is Future[Result[void, string]]
+   stop(ld) is Future[Result[void, string]]
+   pause(ld, disconnectAfter = Duration) is Future[Result[void, string]]
++  pause(ld, disconnectAfter = Duration, keepReceiving = bool) is
++    Future[Result[void, string]]
+   resume(ld) is Future[Result[void, string]]
+ 
+   # --- health ---
+diff --git a/logos_delivery/logos_delivery.nim b/logos_delivery/logos_delivery.nim
+index 84aaceae..664db06a 100644
+--- a/logos_delivery/logos_delivery.nim
++++ b/logos_delivery/logos_delivery.nim
+@@ -19,7 +19,10 @@ import results, chronos, chronicles
+ 
+ # Waku layer
+ import logos_delivery/waku/waku
+-export waku except beginPause, pauseTransport, resumeTransport, isEdgePaused, isEdge
++export waku except
++  beginPause, pauseTransport, pauseForKeepReceiving, resumeTransport,
++  resumeFromKeepReceiving, resumeToKeepReceiving, isEdgePaused, isKeepReceivingPaused,
++  isEdge
+ import
+   logos_delivery/waku/api/[
+     topics, relay, subscriptions, filter, lightpush, store, peer_manager, discovery,
+@@ -71,7 +74,8 @@ type
+     Closed
+ 
+   PauseAction {.pure.} = enum
+-    Pause
++    PauseSilent
++    PauseKeepReceiving
+     Resume
+ 
+   PendingPauseOp = ref object
+@@ -90,11 +94,15 @@ type
+     pauseDelayGen: uint64
+       ## Monotonic counter invalidating superseded delayed pause timers.
+     activeResumeFut: Future[Result[void, string]]
+-      ## In-flight transport resume cancelled immediately by `pause(0)` or `stop`.
++      ## In-flight transport wake or resume cancelled by an opposing transition or stop.
++    activeResumeAction: Opt[PauseAction]
++      ## Transition action owning `activeResumeFut` while it is in flight.
+     activeResumeCancelled: bool
+-      ## True when `pause(0)` or `stop` cancelled `activeResumeFut`.
++      ## True when an opposing transition or `stop` cancelled `activeResumeFut`.
+     pendingPauseOps: seq[PendingPauseOp]
+       ## Active and queued immediate pause/resume operations in arrival order.
++    pausedKeepReceiving: bool
++      ## True while paused in `keepReceiving` mode with filter receiving active.
+     pauseFlushed: bool
+       ## True once the current paused state flushed and checkpointed persistence.
+ 
+@@ -205,6 +213,9 @@ proc removePendingOp(self: LogosDelivery, op: PendingPauseOp) =
+   if idx >= 0:
+     self.pendingPauseOps.delete(idx)
+ 
++func pauseActionFor(keepReceiving: bool): PauseAction =
++  if keepReceiving: PauseAction.PauseKeepReceiving else: PauseAction.PauseSilent
++
+ func latestPendingAction(self: LogosDelivery): Opt[PauseAction] =
+   if self.pendingPauseOps.len > 0:
+     return Opt.some(self.pendingPauseOps[^1].action)
+@@ -229,7 +240,7 @@ proc emitDelayedPauseFailed(
+   )
+ 
+ proc executePause(
+-    self: LogosDelivery, delayed = Opt.none(Duration)
++    self: LogosDelivery, keepReceiving = false, delayed = Opt.none(Duration)
+ ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+   if self.stopWaiters > 0 or
+       self.state notin {LifecycleState.Running, LifecycleState.Paused}:
+@@ -237,12 +248,13 @@ proc executePause(
+   if not self.waku.isEdge():
+     return err("could not pause: only an edge node can be paused")
+ 
+-  let op = PendingPauseOp(action: PauseAction.Pause)
++  let op = PendingPauseOp(action: pauseActionFor(keepReceiving))
+   self.pendingPauseOps.add(op)
+   defer:
+     self.removePendingOp(op)
+ 
+-  if not self.activeResumeFut.isNil() and not self.activeResumeFut.finished():
++  if not self.activeResumeFut.isNil() and not self.activeResumeFut.finished() and
++      self.activeResumeAction != Opt.some(op.action):
+     self.activeResumeCancelled = true
+     self.activeResumeFut.cancelSoon()
+ 
+@@ -253,22 +265,81 @@ proc executePause(
+   if self.isSuperseded(op) or
+       self.state notin {LifecycleState.Running, LifecycleState.Paused}:
+     return err("could not pause: cancelled")
+-  if self.state == LifecycleState.Paused and self.pauseFlushed:
++  if self.state == LifecycleState.Paused and self.pausedKeepReceiving == keepReceiving and
++      self.pauseFlushed:
+     return ok()
+ 
+-  if self.state == LifecycleState.Running:
+-    # Reject new sends, kernel ops, and dials before the first await.
+-    # Pause RecvService first so no new MessageReceivedEvent fires.
++  var pauseRes = Result[void, string].ok()
++  if not keepReceiving:
++    if self.state == LifecycleState.Running or self.pausedKeepReceiving:
++      # Reject new sends, kernel ops, and dials before the first await.
++      # Pause RecvService first so no new MessageReceivedEvent fires.
++      self.pauseFlushed = false
++      if not self.messagingClient.isNil():
++        self.messagingClient.markSendPaused()
++      self.waku.beginPause()
++      if not self.messagingClient.isNil():
++        await noCancel self.messagingClient.pauseRecv()
++      if not self.messagingClient.isNil():
++        await noCancel self.messagingClient.pauseSend()
++
++    pauseRes = await noCancel self.waku.pauseTransport()
++    self.state = LifecycleState.Paused
++    self.pausedKeepReceiving = false
++    self.pauseFlushed = pauseRes.isOk()
++  elif self.state == LifecycleState.Running:
+     self.pauseFlushed = false
+-    self.waku.beginPause()
+     if not self.messagingClient.isNil():
+-      await noCancel self.messagingClient.pauseRecv()
++      self.messagingClient.markSendPaused()
++    if not self.messagingClient.isNil():
++      await noCancel self.messagingClient.pauseRecvLoops()
+     if not self.messagingClient.isNil():
+       await noCancel self.messagingClient.pauseSend()
+ 
+-  let pauseRes = await noCancel self.waku.pauseTransport()
+-  self.state = LifecycleState.Paused
+-  self.pauseFlushed = pauseRes.isOk()
++    pauseRes = await noCancel self.waku.pauseForKeepReceiving()
++    self.state = LifecycleState.Paused
++    self.pausedKeepReceiving = true
++    self.pauseFlushed = pauseRes.isOk()
++  elif self.pausedKeepReceiving:
++    pauseRes = await noCancel self.waku.pauseForKeepReceiving()
++    self.state = LifecycleState.Paused
++    self.pauseFlushed = pauseRes.isOk()
++  else:
++    self.pauseFlushed = false
++    if not self.messagingClient.isNil():
++      await noCancel self.messagingClient.enableLiveRecv()
++    var wakeCompleted = false
++    let wakeFut = self.waku.resumeToKeepReceiving()
++    self.activeResumeCancelled = false
++    self.activeResumeAction = Opt.some(PauseAction.PauseKeepReceiving)
++    self.activeResumeFut = wakeFut
++    defer:
++      if self.activeResumeFut == wakeFut:
++        self.activeResumeFut = nil
++        self.activeResumeAction = Opt.none(PauseAction)
++        self.activeResumeCancelled = false
++      if not wakeCompleted:
++        if not wakeFut.finished():
++          await noCancel wakeFut.cancelAndWait()
++        if not self.messagingClient.isNil():
++          await noCancel self.messagingClient.pauseRecv()
++        (await noCancel self.waku.pauseTransport()).isOkOr:
++          debug "Rollback pause after failed keepReceiving wake failed", error = error
++
++    let wakeRes =
++      try:
++        await wakeFut
++      except CancelledError as exc:
++        if self.activeResumeCancelled:
++          return err("could not pause: cancelled")
++        raise exc
++
++    if self.waku.isKeepReceivingPaused():
++      wakeCompleted = true
++      self.state = LifecycleState.Paused
++      self.pausedKeepReceiving = true
++      self.pauseFlushed = wakeRes.isOk()
++    pauseRes = wakeRes
+ 
+   if self.isSuperseded(op):
+     return err("could not pause: cancelled")
+@@ -279,7 +350,7 @@ proc executePause(
+   return ok()
+ 
+ proc runDelayedPause(
+-    self: LogosDelivery, delay: Duration, expectedGen: uint64
++    self: LogosDelivery, delay: Duration, keepReceiving: bool, expectedGen: uint64
+ ) {.async: (raises: [CancelledError]).} =
+   try:
+     await sleepAsync(delay)
+@@ -292,13 +363,19 @@ proc runDelayedPause(
+   if self.stopWaiters > 0 or self.pauseDelayGen != expectedGen or
+       self.state notin {LifecycleState.Running, LifecycleState.Paused}:
+     return
+-  (await noCancel self.executePause(Opt.some(delay))).isOkOr:
++  (await noCancel self.executePause(keepReceiving, Opt.some(delay))).isOkOr:
+     debug "Delayed pause did not complete", error = error
+ 
+ proc pause*(
+-    self: LogosDelivery, disconnectAfter = DefaultPauseDisconnectDelay
++    self: LogosDelivery,
++    disconnectAfter = DefaultPauseDisconnectDelay,
++    keepReceiving = false,
+ ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+-  ## Tells an edge node that its host needs no live messages for now.
++  ## Tells an edge node that its host moved to the background.
++  ## `disconnectAfter` is `DefaultPauseDisconnectDelay` by default.
++  ## `keepReceiving` is false by default.
++  ## With `keepReceiving == true`, keeps Switch and filter subscriptions active.
++  ## Filter peers are pinged every 180 s on `CLOCK_BOOTTIME` while other loops stop.
+   ## With `disconnectAfter == ZeroDuration`, waits until teardown and flush complete.
+   ## If persistence flush fails, returns an error while leaving the node paused.
+   ## With a positive delay, schedules teardown and returns immediately.
+@@ -314,14 +391,18 @@ proc pause*(
+   self.cancelPendingPauseDelay()
+ 
+   if disconnectAfter > ZeroDuration:
++    let target = pauseActionFor(keepReceiving)
+     let latest = self.latestPendingAction()
+-    if latest == Opt.some(PauseAction.Pause) or
+-        (latest.isNone() and self.state == LifecycleState.Paused and self.pauseFlushed):
++    if latest == Opt.some(target) or (
++      latest.isNone() and self.state == LifecycleState.Paused and
++      self.pausedKeepReceiving == keepReceiving and self.pauseFlushed
++    ):
+       return ok()
+-    self.pauseDelayFut = self.runDelayedPause(disconnectAfter, self.pauseDelayGen)
++    self.pauseDelayFut =
++      self.runDelayedPause(disconnectAfter, keepReceiving, self.pauseDelayGen)
+     return ok()
+ 
+-  return await self.executePause()
++  return await self.executePause(keepReceiving)
+ 
+ proc resume*(
+     self: LogosDelivery
+@@ -343,6 +424,11 @@ proc resume*(
+   defer:
+     self.removePendingOp(op)
+ 
++  if not self.activeResumeFut.isNil() and not self.activeResumeFut.finished() and
++      self.activeResumeAction != Opt.some(PauseAction.Resume):
++    self.activeResumeCancelled = true
++    self.activeResumeFut.cancelSoon()
++
+   await self.lifecycle.acquire()
+   defer:
+     self.lifecycle.release2()
+@@ -353,19 +439,31 @@ proc resume*(
+   if self.state == LifecycleState.Running:
+     return ok()
+ 
++  let wasKeepReceiving = self.pausedKeepReceiving
+   var resumeCompleted = false
+   self.pauseFlushed = false
+-  let resumeFut = self.waku.resumeTransport()
++  let resumeFut =
++    if wasKeepReceiving:
++      self.waku.resumeFromKeepReceiving()
++    else:
++      self.waku.resumeTransport()
+   self.activeResumeCancelled = false
++  self.activeResumeAction = Opt.some(PauseAction.Resume)
+   self.activeResumeFut = resumeFut
+   defer:
+     if self.activeResumeFut == resumeFut:
+       self.activeResumeFut = nil
++      self.activeResumeAction = Opt.none(PauseAction)
+       self.activeResumeCancelled = false
+     if not resumeCompleted:
+       if not resumeFut.finished():
+         await noCancel resumeFut.cancelAndWait()
+-      if not self.waku.isEdgePaused():
++      if wasKeepReceiving:
++        if not self.waku.isKeepReceivingPaused() and not self.waku.isEdgePaused():
++          (await noCancel self.waku.pauseForKeepReceiving()).isOkOr:
++            debug "Rollback keepReceiving pause after failed resume failed",
++              error = error
++      elif not self.waku.isEdgePaused():
+         (await noCancel self.waku.pauseTransport()).isOkOr:
+           debug "Rollback pause after failed resume failed", error = error
+ 
+@@ -385,6 +483,7 @@ proc resume*(
+   if not self.messagingClient.isNil():
+     self.messagingClient.resumeServices()
+   self.state = LifecycleState.Running
++  self.pausedKeepReceiving = false
+   resumeCompleted = true
+   return ok()
+ 
+@@ -443,6 +542,7 @@ proc start*(self: LogosDelivery): Future[Result[void, string]] {.async.} =
+     self.messagingClient.start().isOkOr:
+       return err("failed to start MessagingClient: " & error)
+ 
++  self.pausedKeepReceiving = false
+   self.pauseFlushed = false
+   startSucceeded = true
+   return ok()
+@@ -467,6 +567,7 @@ proc stop*(
+     self.lifecycle.release2()
+     return ok()
+   self.state = LifecycleState.Stopping
++  self.pausedKeepReceiving = false
+   self.pauseFlushed = false
+   var stopSucceeded = false
+   defer:
+@@ -508,6 +609,7 @@ proc close*(
+     self.lifecycle.release2()
+     return ok()
+   self.state = LifecycleState.Stopping
++  self.pausedKeepReceiving = false
+   self.pauseFlushed = false
+   defer:
+     self.state = LifecycleState.Closed
+diff --git a/logos_delivery/messaging/api/send.nim b/logos_delivery/messaging/api/send.nim
+index 606dacf1..70695656 100644
+--- a/logos_delivery/messaging/api/send.nim
++++ b/logos_delivery/messaging/api/send.nim
+@@ -15,7 +15,7 @@ proc canReachPeer(self: MessagingClient, pubsubTopic: PubsubTopic): bool =
+   ## lightpush attempt can select for `pubsubTopic`. That attempt dials its peer,
+   ## so an edge whose only peer is its lightpush service peer gets its first
+   ## connection from a send.
+-  if self.waku.isEdgePaused():
++  if self.sendPaused or self.waku.isEdgePaused():
+     return false
+   return self.waku.hasConnectedPeer() or self.waku.lightpushPeerAvailable(pubsubTopic)
+ 
+diff --git a/logos_delivery/messaging/delivery_service/recv_service/recv_service.nim b/logos_delivery/messaging/delivery_service/recv_service/recv_service.nim
+index ff91be91..8435c2bb 100644
+--- a/logos_delivery/messaging/delivery_service/recv_service/recv_service.nim
++++ b/logos_delivery/messaging/delivery_service/recv_service/recv_service.nim
+@@ -101,17 +101,30 @@ type RecvService* = ref object of RootObj
+   recentReceivedMsgs: Table[WakuMessageHash, Timestamp]
+     ## hash of each message received in the last `MaxMessageLife`, with its
+     ## local receipt time
++  lastPruneAt: Timestamp
+ 
+   msgPrunerHandler: Future[void] ## removes too old messages
+ 
+   backfill*: BackfillState
+   paused: bool
+     ## True while paused; stops backfill worker and pruner without dropping state.
++  loopsPaused: bool
++    ## True while periodic pruner and backfill loops are paused during keepReceiving.
+   stopping: bool
+     ## Lets the worker stop at shutdown. A broker request catches
+     ## `CancelledError` and does not raise it again, so a cancel may not reach
+     ## the worker. Remove this flag when broker requests raise it again.
+ 
++func pruneExpiredMessages(self: RecvService, now: Timestamp) =
++  let oldestAllowedTime = now - MaxMessageLife.nanos
++  var expired: seq[WakuMessageHash]
++  for msgHash, rxTime in self.recentReceivedMsgs:
++    if rxTime <= oldestAllowedTime:
++      expired.add(msgHash)
++  for msgHash in expired:
++    self.recentReceivedMsgs.del(msgHash)
++  self.lastPruneAt = now
++
+ proc processIncomingMessage(
+     self: RecvService, pubsubTopic: string, message: WakuMessage, source: MessageSource
+ ): bool =
+@@ -128,6 +141,10 @@ proc processIncomingMessage(
+       shard = pubsubTopic, contentTopic = message.contentTopic
+     return false
+ 
++  let now = getNowInNanosecondTime()
++  if self.msgPrunerHandler.isNil() and now - self.lastPruneAt >= PruneOldMsgsPeriod.nanos:
++    self.pruneExpiredMessages(now)
++
+   let msgHash = computeMessageHash(pubsubTopic, message)
+   if self.recentReceivedMsgs.hasKey(msgHash):
+     trace "skipping duplicate message",
+@@ -138,7 +155,7 @@ proc processIncomingMessage(
+ 
+   # Local receipt time: a message recovered from Store stays known for the
+   # full period whatever its own timestamp.
+-  self.recentReceivedMsgs[msgHash] = getNowInNanosecondTime()
++  self.recentReceivedMsgs[msgHash] = now
+   recordReceived(source, message.payload.len)
+   info "Message received",
+     msg_hash = msgHash.to0xHex(),
+@@ -389,7 +406,7 @@ proc backfillFetchAllTopics(
+   var waitUntil = Opt.none(Timestamp)
+   for i in 0 ..< candidates.len:
+     let topic = candidates[(first + i) mod candidates.len]
+-    if self.stopping or self.paused:
++    if self.stopping or self.paused or self.loopsPaused:
+       return ZeroDuration
+     if not self.backfill.isCandidate(topic):
+       continue # changed during this pass
+@@ -432,20 +449,20 @@ proc backfillWorker(self: RecvService) {.async.} =
+   let query: BackfillQuery = proc(
+       request: StoreQueryRequest
+   ): Future[Result[StoreQueryResponse, string]] {.async.} =
+-    if self.stopping or self.paused:
++    if self.stopping or self.paused or self.loopsPaused:
+       return err("receive service is not active")
+     return await self.waku.storeQueryToAny(request, self.backfill.queryTimeout)
+   let deliver: BackfillDeliver = proc(
+       pubsubTopic: PubsubTopic, message: WakuMessage
+   ): bool {.gcsafe, raises: [].} =
+-    if self.stopping or self.paused:
++    if self.stopping or self.paused or self.loopsPaused:
+       return false
+     if not self.waku.isContentSubscribed(pubsubTopic, message.contentTopic):
+       return false
+     discard self.processIncomingMessage(pubsubTopic, message, MessageSource.History)
+     return true
+   var first = 0
+-  while not self.stopping and not self.paused:
++  while not self.stopping and not self.paused and not self.loopsPaused:
+     let candidates = self.backfill.candidates()
+     if candidates.len == 0:
+       self.backfill.caughtUp.fire()
+@@ -460,7 +477,7 @@ proc backfillWorker(self: RecvService) {.async.} =
+       continue
+     let wait = await self.backfillFetchAllTopics(candidates, first, query, deliver)
+     inc first
+-    if self.stopping or self.paused:
++    if self.stopping or self.paused or self.loopsPaused:
+       break
+     if wait == ZeroDuration or self.backfill.candidates().len == 0:
+       continue # more to fetch now, or idle. The top of the loop handles both.
+@@ -547,19 +564,15 @@ proc new*(
+ 
+ proc loopPruneOldMessages(self: RecvService) {.async.} =
+   while true:
+-    let oldestAllowedTime = getNowInNanosecondTime() - MaxMessageLife.nanos
+-    var expired: seq[WakuMessageHash]
+-    for msgHash, rxTime in self.recentReceivedMsgs:
+-      if rxTime <= oldestAllowedTime:
+-        expired.add(msgHash)
+-    for msgHash in expired:
+-      self.recentReceivedMsgs.del(msgHash)
++    self.pruneExpiredMessages(getNowInNanosecondTime())
+     await sleepAsync(PruneOldMsgsPeriod)
+ 
+ proc startRecvService*(self: RecvService, job: persistency.Job) =
+   ## `job` is the messaging layer's Persistency job, nil when the layer has none.
+   self.stopping = false
+   self.paused = false
++  self.loopsPaused = false
++  self.lastPruneAt = getNowInNanosecondTime()
+   self.msgPrunerHandler = self.loopPruneOldMessages()
+ 
+   proc onSeen(event: MessageSeenEvent) {.async: (raises: []).} =
+@@ -622,9 +635,23 @@ proc startRecvService*(self: RecvService, job: persistency.Job) =
+ 
+   self.backfill.task = self.backfillWorker()
+ 
++proc pauseRecvLoops*(self: RecvService) {.async: (raises: []).} =
++  ## Stops pruner and backfill workers while keeping live message reception active.
++  self.loopsPaused = true
++  self.backfill.wake.fire()
++  var tasks: seq[Future[void]]
++  for task in [self.msgPrunerHandler, self.backfill.task]:
++    if not task.isNil():
++      tasks.add(task)
++  self.msgPrunerHandler = nil
++  self.backfill.task = nil
++  if tasks.len > 0:
++    await cancelAndWait(tasks)
++
+ proc pauseRecvService*(self: RecvService) {.async: (raises: []).} =
+   ## Stops pruner and backfill workers and flushes the outage record to disk.
+   self.paused = true
++  self.loopsPaused = true
+   self.backfill.wake.fire()
+   var tasks: seq[Future[void]]
+   for task in [self.msgPrunerHandler, self.backfill.task]:
+@@ -636,11 +663,27 @@ proc pauseRecvService*(self: RecvService) {.async: (raises: []).} =
+     await cancelAndWait(tasks)
+   await self.backfillLiveChanged(false)
+ 
++proc enableLiveRecv*(self: RecvService) {.async: (raises: []).} =
++  ## Re-enables live reception while keeping pruner and backfill workers stopped.
++  if self.stopping:
++    return
++  if self.backfill.started and self.backfill.pendingSubscriptionChanges.len > 0:
++    var ops: seq[TxOp]
++    for change in self.backfill.pendingSubscriptionChanges:
++      ops.add(self.backfill.applySubscriptionChange(change))
++    self.backfill.pendingSubscriptionChanges.setLen(0)
++    await self.backfillWriteRecords(ops)
++  self.paused = false
++  self.loopsPaused = true
++  if self.hasLiveDelivery() and not self.backfill.live:
++    doAssert self.backfill.applyLiveChange(true).len == 0
++
+ proc resumeRecvService*(self: RecvService) {.gcsafe, raises: [].} =
+   ## Restarts pruner and backfill workers after `pauseRecvService`.
+   if self.stopping:
+     return
+   self.paused = false
++  self.loopsPaused = false
+   if self.hasLiveDelivery() and not self.backfill.live:
+     doAssert self.backfill.applyLiveChange(true).len == 0
+     self.backfill.wake.fire()
+@@ -652,6 +695,7 @@ proc resumeRecvService*(self: RecvService) {.gcsafe, raises: [].} =
+ proc stopRecvService*(self: RecvService) {.async.} =
+   self.stopping = true
+   self.paused = false
++  self.loopsPaused = false
+   let seenMsgListener = self.seenMsgListener
+   let protocolHealthListener = self.protocolHealthListener
+   let shardHealthListener = self.shardHealthListener
+diff --git a/logos_delivery/messaging/messaging_client.nim b/logos_delivery/messaging/messaging_client.nim
+index 1ccb4765..4f45f068 100644
+--- a/logos_delivery/messaging/messaging_client.nim
++++ b/logos_delivery/messaging/messaging_client.nim
+@@ -27,6 +27,7 @@ type MessagingClient* = ref object
+   started*: bool
+     ## `start` sets it last and `stop` clears it first. `checkApiAvailability` reads it.
+   stopping*: bool ## True while `stop` runs.
++  sendPaused*: bool ## True while paused so new sends fail immediately.
+   sendTimeClock: proc(): Timestamp {.gcsafe, raises: [].}
+     ## The clock that `nextTimestamp` reads. A test can set a clock that does not
+     ## move.
+diff --git a/logos_delivery/messaging/messaging_client_lifecycle.nim b/logos_delivery/messaging/messaging_client_lifecycle.nim
+index a99543db..eced7f1a 100644
+--- a/logos_delivery/messaging/messaging_client_lifecycle.nim
++++ b/logos_delivery/messaging/messaging_client_lifecycle.nim
+@@ -63,6 +63,7 @@ proc start*(self: MessagingClient): Result[void, string] =
+     return err(error)
+ 
+   self.persistencyJob = getMessagingJob(self.brokerCtx)
++  self.sendPaused = false
+   self.recvService.startRecvService(self.persistencyJob)
+   self.rateLimitManager.start()
+   self.sendService.startSendService()
+@@ -70,6 +71,18 @@ proc start*(self: MessagingClient): Result[void, string] =
+   self.started = true
+   ok()
+ 
++func markSendPaused*(self: MessagingClient) {.gcsafe, raises: [].} =
++  ## Rejects new outgoing sends synchronously before async pause teardown begins.
++  if self.isNil():
++    return
++  self.sendPaused = true
++
++proc pauseRecvLoops*(self: MessagingClient) {.async: (raises: []).} =
++  ## Stops receive pruner and backfill loops while keeping live reception active.
++  if self.isNil() or not self.started:
++    return
++  await self.recvService.pauseRecvLoops()
++
+ proc pauseRecv*(self: MessagingClient) {.async: (raises: []).} =
+   ## Stops incoming message dispatch, pruner, and backfill while keeping state.
+   if self.isNil() or not self.started:
+@@ -80,13 +93,21 @@ proc pauseSend*(self: MessagingClient) {.async: (raises: []).} =
+   ## Stops send and rate-limit services after channels finish draining ingress.
+   if self.isNil() or not self.started:
+     return
++  self.sendPaused = true
+   await self.sendService.stopSendService()
+   await self.rateLimitManager.stop()
+ 
++proc enableLiveRecv*(self: MessagingClient) {.async: (raises: []).} =
++  ## Re-enables live message reception without starting background workers.
++  if self.isNil() or not self.started:
++    return
++  await self.recvService.enableLiveRecv()
++
+ proc resumeServices*(self: MessagingClient) {.gcsafe, raises: [].} =
+   ## Restarts messaging services after `pauseRecv` and `pauseSend`.
+   if self.isNil() or not self.started:
+     return
++  self.sendPaused = false
+   self.recvService.resumeRecvService()
+   self.rateLimitManager.start()
+   self.sendService.startSendService()
+@@ -96,6 +117,7 @@ proc stop*(self: MessagingClient) {.async.} =
+     return
+   # The API calls fail from this point, also while the services below stop.
+   self.started = false
++  self.sendPaused = false
+   self.stopping = true
+   defer:
+     self.stopping = false
+diff --git a/logos_delivery/waku/api/discovery.nim b/logos_delivery/waku/api/discovery.nim
+index 7aab9f7e..f7614c52 100644
+--- a/logos_delivery/waku/api/discovery.nim
++++ b/logos_delivery/waku/api/discovery.nim
+@@ -17,7 +17,7 @@ proc dnsDiscovery*(
+     self: Waku, enrTreeUrl: string, nameServer: string, timeoutMs: int
+ ): Future[Result[seq[string], string]] {.async.} =
+   try:
+-    if self.isEdgePaused():
++    if self.isEdgePaused() or self.isKeepReceivingPaused():
+       return err("node is paused")
+     let dnsNameServers = @[parseIpAddress(nameServer)]
+     let discoveredPeers = (
+@@ -49,7 +49,7 @@ proc discv5UpdateBootnodes*(
+ 
+ proc startDiscv5*(self: Waku): Future[Result[bool, string]] {.async.} =
+   try:
+-    if self.isEdgePaused():
++    if self.isEdgePaused() or self.isKeepReceivingPaused():
+       return err("node is paused")
+     if self.wakuDiscv5.isNil():
+       return err("discv5 not started")
+@@ -72,7 +72,7 @@ proc peerExchangeRequest*(
+     self: Waku, numPeers: uint64
+ ): Future[Result[int, string]] {.async.} =
+   try:
+-    if self.isEdgePaused():
++    if self.isEdgePaused() or self.isKeepReceivingPaused():
+       return err("node is paused")
+     let numPeersRecv = (await self.node.fetchPeerExchangePeers(numPeers)).valueOr:
+       return err("failed peer exchange: " & $error)
+diff --git a/logos_delivery/waku/api/publish.nim b/logos_delivery/waku/api/publish.nim
+index 4484736b..db0ff3d5 100644
+--- a/logos_delivery/waku/api/publish.nim
++++ b/logos_delivery/waku/api/publish.nim
+@@ -132,7 +132,7 @@ proc mixReady*(self: Waku): bool =
+   ## True when mix can carry a message of this node now, given an exit for it.
+   ## `mixLightpushPublishToAny` selects the exit and reports SERVICE_NOT_AVAILABLE
+   ## when it finds none.
+-  if self.isEdgePaused():
++  if self.isEdgePaused() or self.node.wakuMix.isNil() or not self.node.wakuMix.started:
+     return false
+   return self.node.mixUnusable() == MixUnusable.None
+ 
+diff --git a/logos_delivery/waku/discovery/service_discovery.nim b/logos_delivery/waku/discovery/service_discovery.nim
+index 3cbd4cfb..15669f8d 100644
+--- a/logos_delivery/waku/discovery/service_discovery.nim
++++ b/logos_delivery/waku/discovery/service_discovery.nim
+@@ -67,11 +67,14 @@ BrokerImplement ServicePeerDiscovery of IPeerDiscovery:
+       return err("service backend: not mounted")
+     if self.running:
+       return ok()
+-    await self.inner.start()
+     var started = false
+     defer:
+       if not started:
+         await noCancel self.inner.stop()
++    try:
++      await self.inner.start()
++    except CancelledError:
++      return err("service backend: start cancelled")
+ 
+     # Bridge the node-level event onto the instance-scoped interface event,
+     # on the node's context only; dropped again in stopDiscovery.
+@@ -97,13 +100,12 @@ BrokerImplement ServicePeerDiscovery of IPeerDiscovery:
+   ): Future[Result[void, string]] {.async.} =
+     if not self.running:
+       return ok()
++    self.running = false
+     if self.discoveredListener.isSome():
+-      await PeersDiscoveredEvent.dropListener(
+-        self.inner.brokerCtx, self.discoveredListener.get()
+-      )
++      let listener = self.discoveredListener.get()
+       self.discoveredListener = Opt.none(PeersDiscoveredEventListener)
++      await PeersDiscoveredEvent.dropListener(self.inner.brokerCtx, listener)
+     await self.inner.stop()
+-    self.running = false
+     ok()
+ 
+   method lookupServicePeers(
+@@ -111,6 +113,8 @@ BrokerImplement ServicePeerDiscovery of IPeerDiscovery:
+   ): Future[Result[seq[DiscoveredPeer], string]] {.async.} =
+     if self.inner.isNil():
+       return err("service backend: not mounted")
++    if not self.running:
++      return err("service backend: not running")
+     let serviceId = ?serviceIdOf(key)
+     let peers = ?await self.inner.lookupServicePeers(serviceId)
+     var found = peers.mapIt(it.toDiscoveredPeer())
+@@ -126,6 +130,8 @@ BrokerImplement ServicePeerDiscovery of IPeerDiscovery:
+   ): Future[Result[void, string]] {.async.} =
+     if self.inner.isNil():
+       return err("service backend: not mounted")
++    if not self.running:
++      return err("service backend: not running")
+     ## Same as the external backend: this node signs the record it advertises
+     ## and libp2p publishes it verbatim under this one service. The switch is
+     ## ours here, so identity and key are read from it directly.
+@@ -200,6 +206,8 @@ BrokerImplement ServicePeerDiscovery of IPeerDiscovery:
+   ): Future[Result[seq[DiscoveredPeer], string]] {.async.} =
+     if self.inner.isNil():
+       return err("service backend: not mounted")
++    if not self.running:
++      return err("service backend: not running")
+     let recordsRes = catch:
+       await self.inner.protocol.lookupRandom()
+     let records = recordsRes.valueOr:
+diff --git a/logos_delivery/waku/discovery/waku_kademlia.nim b/logos_delivery/waku/discovery/waku_kademlia.nim
+index 013bed63..e27e5faa 100644
+--- a/logos_delivery/waku/discovery/waku_kademlia.nim
++++ b/logos_delivery/waku/discovery/waku_kademlia.nim
+@@ -142,6 +142,8 @@ proc lookupServicePeers*(
+ ): Future[Result[seq[RemotePeerInfo], string]] {.async: (raises: []).} =
+   if self.protocol.isNil():
+     return err("cannot lookup service peers: service discovery not mounted")
++  if not self.protocol.started:
++    return err("cannot lookup service peers: service discovery not running")
+ 
+   let serviceId = service.hashServiceId()
+ 
+@@ -303,7 +305,10 @@ proc advertiseServices(self: WakuKademlia) =
+       notice "Failed to advertise configured service",
+         service = service.id, error = error
+ 
+-proc start*(self: WakuKademlia) {.async: (raises: []).} =
++proc start*(self: WakuKademlia) {.async: (raises: [CancelledError]).} =
++  if not self.protocol.started:
++    await self.protocol.start()
++
+   for serviceId in self.servicesToDiscover:
+     discard self.protocol.registerInterest(serviceId)
+ 
+@@ -360,6 +365,9 @@ proc stop*(self: WakuKademlia) {.async: (raises: []).} =
+   for serviceId in self.servicesToAdvertise.keys.toSeq():
+     await noCancel self.protocol.stopAdvertising(serviceId)
+ 
++  if self.protocol.started:
++    await noCancel self.protocol.stop()
++
+   info "Kademlia discovery stopped"
+ 
+ func ownClusterId*(self: WakuKademlia): uint16 =
+@@ -367,7 +375,8 @@ func ownClusterId*(self: WakuKademlia): uint16 =
+ 
+ proc addServiceToDiscover*(self: WakuKademlia, service: string) =
+   if not self.servicesToDiscover.containsOrIncl(service):
+-    discard self.protocol.registerInterest(service)
++    if self.protocol.started:
++      discard self.protocol.registerInterest(service)
+     debug "Added service to discover", service
+ 
+ proc addServiceToAdvertise*(
+diff --git a/logos_delivery/waku/factory/node_factory.nim b/logos_delivery/waku/factory/node_factory.nim
+index f1a97512..964cb774 100644
+--- a/logos_delivery/waku/factory/node_factory.nim
++++ b/logos_delivery/waku/factory/node_factory.nim
+@@ -486,7 +486,7 @@ proc connectBootstrapNodes(
+ 
+   return ok()
+ 
+-proc connectBootstrapNodesBackground(
++proc connectBootstrapNodesBackground*(
+     node: WakuNode,
+     conf: KernelConf,
+     staticNodes: seq[string],
+@@ -500,10 +500,12 @@ proc startNode*(
+     conf: KernelConf,
+     dynamicBootstrapNodes: seq[RemotePeerInfo] = @[],
+     blockingBootstrap = true,
++    periodicLoops = true,
+ ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+   ## Start a configured node and all mounted protocols.
+   ## Connect to static nodes and start keep-alive.
+   ## When `blockingBootstrap` is false, bootstrap dials run in the background.
++  ## `periodicLoops` is true by default.
+ 
+   let staticNodes = conf.staticNodes().valueOr:
+     return err("could not start the node: " & error)
+@@ -513,7 +515,7 @@ proc startNode*(
+   info "Running nwaku node", version = git_version
+ 
+   try:
+-    await node.start()
++    await node.start(periodicLoops = periodicLoops)
+   except CancelledError as exc:
+     raise exc
+   except CatchableError:
+@@ -522,7 +524,7 @@ proc startNode*(
+   # Backend work that needs a running node, such as the external backend's
+   # membership check, its first call to the host. The backend handles its own
+   # failures, so the node starts regardless; only cancellation stops startup.
+-  if not node.rlnStartupHookRan and node.rlnPlugin.isSome() and
++  if periodicLoops and not node.rlnStartupHookRan and node.rlnPlugin.isSome() and
+       not node.rlnPlugin.get().onNodeStarted.isNil():
+     await node.rlnPlugin.get().onNodeStarted()
+     node.rlnStartupHookRan = true
+@@ -530,7 +532,7 @@ proc startNode*(
+   # With `configuredStoreNodesOnly`, the store client health counts only the
+   # configured store nodes that are connected. Do not wait for the dials, so
+   # an unreachable store node does not make the start slow. `stop` cancels them.
+-  if conf.protocolsConf.store.configuredStoreNodesOnly:
++  if periodicLoops and conf.protocolsConf.store.configuredStoreNodesOnly:
+     node.storeNodesConnectFut =
+       node.connectToNodes(conf.configuredStoreNodes(), "store")
+ 
+@@ -544,15 +546,15 @@ proc startNode*(
+   #
+   # Use px to periodically get peers if discv5 is disabled, as discv5 nodes have their own
+   # periodic loop to find peers and px returned peers actually come from discv5
+-  if discv5Conf.isNone():
++  if periodicLoops and discv5Conf.isNone():
+     node.startPeerExchangeLoop()
+ 
+   # Protect static peers before `peerManager.start()` runs the first prune tick.
+-  if staticNodes.len > 0:
++  if periodicLoops and staticNodes.len > 0:
+     node.peerManager.startStaticPeersRedial(staticNodes)
+ 
+   # Maintain relay connections
+-  if conf.protocolsConf.relay:
++  if periodicLoops and conf.protocolsConf.relay:
+     node.peerManager.start()
+ 
+   return ok()
+diff --git a/logos_delivery/waku/node/boot_time_sleep.nim b/logos_delivery/waku/node/boot_time_sleep.nim
+new file mode 100644
+index 00000000..5be00e60
+--- /dev/null
++++ b/logos_delivery/waku/node/boot_time_sleep.nim
+@@ -0,0 +1,85 @@
++## Sleep helper backed by a CLOCK_BOOTTIME timerfd on Linux and Android.
++## Counts time spent in device suspend without waking the device early.
++## Falls back to Chronos `sleepAsync` on non-Linux targets or timerfd errors.
++{.push raises: [].}
++
++import chronos
++
++when defined(linux):
++  import std/[oserrors, posix], chronicles, results
++
++  logScope:
++    topics = "waku node boottime"
++
++  const ClockBootTime = ClockId(7)
++  var TfdNonBlock {.importc: "TFD_NONBLOCK", header: "<sys/timerfd.h>".}: cint
++  var TfdCloExec {.importc: "TFD_CLOEXEC", header: "<sys/timerfd.h>".}: cint
++
++  proc timerfd_create(
++    clockId: ClockId, flags: cint
++  ): cint {.importc, header: "<sys/timerfd.h>".}
++
++  proc timerfd_settime(
++    fd: cint, flags: cint, newValue: ptr Itimerspec, oldValue: ptr Itimerspec
++  ): cint {.importc, header: "<sys/timerfd.h>".}
++
++  proc armBootTimer(duration: Duration): Result[cint, string] =
++    let fd = timerfd_create(ClockBootTime, TfdNonBlock or TfdCloExec)
++    if fd < 0:
++      return err("could not create CLOCK_BOOTTIME timer: " & $osLastError())
++
++    # A zero expiry disarms timerfd, so clamp non-positive durations to 1 ns.
++    let ns = max(duration.nanoseconds, 1)
++    var spec: Itimerspec
++    spec.it_value.tv_sec = posix.Time(ns div 1_000_000_000)
++    spec.it_value.tv_nsec = clong(ns mod 1_000_000_000)
++    if timerfd_settime(fd, 0, addr spec, nil) != 0:
++      let code = osLastError()
++      discard posix.close(fd)
++      return err("could not arm CLOCK_BOOTTIME timer: " & $code)
++    return ok(fd)
++
++  type Fired = Future[void].Raising([CancelledError])
++
++  proc waitReadable(fd: AsyncFD): Result[Fired, string] =
++    let fired = Fired.init("bootTimeSleep")
++    proc onReadable(udata: pointer) {.gcsafe, raises: [].} =
++      if fired.finished():
++        return
++      var expirations: uint64
++      discard posix.read(cint(fd), addr expirations, sizeof(expirations))
++      if not fired.finished():
++        fired.complete()
++
++    register2(fd).isOkOr:
++      return err("could not register CLOCK_BOOTTIME timer: " & $error)
++    addReader2(fd, onReadable).isOkOr:
++      discard unregister2(fd)
++      return err("could not watch CLOCK_BOOTTIME timer: " & $error)
++    return ok(fired)
++
++  proc bootTimeSleep*(duration: Duration) {.async: (raises: [CancelledError]).} =
++    var timerFd = armBootTimer(duration).valueOr:
++      debug "Boot-time sleep falling back to Chronos clock", error = error
++      await sleepAsync(duration)
++      return
++    defer:
++      if timerFd >= 0:
++        discard posix.close(timerFd)
++
++    let asyncFd = AsyncFD(timerFd)
++    let fired = waitReadable(asyncFd).valueOr:
++      discard posix.close(timerFd)
++      timerFd = -1
++      debug "Boot-time sleep falling back to Chronos clock", error = error
++      await sleepAsync(duration)
++      return
++    defer:
++      discard removeReader2(asyncFd)
++      discard unregister2(asyncFd)
++
++    await fired
++
++else:
++  proc bootTimeSleep*(duration: Duration) {.async: (raises: [CancelledError]).} =
++    await sleepAsync(duration)
+diff --git a/logos_delivery/waku/node/delivery_dialer.nim b/logos_delivery/waku/node/delivery_dialer.nim
+index 96ad84f1..3d64336c 100644
+--- a/logos_delivery/waku/node/delivery_dialer.nim
++++ b/logos_delivery/waku/node/delivery_dialer.nim
+@@ -6,7 +6,9 @@ import
+   libp2p/dial,
+   libp2p/dialer,
+   libp2p/switch,
++  libp2p/connmanager,
+   libp2p/peerid,
++  libp2p/peerinfo,
+   libp2p/multiaddress,
+   libp2p/stream/connection,
+   libp2p/muxers/muxer,
+@@ -20,7 +22,10 @@ const QuicDialTimeout* = 3.seconds
+   ## address. An unreachable quic address otherwise stalls for lsquic's 10s
+   ## handshake timeout, which is the peer manager's whole dial budget.
+ 
+-proc isQuic(ma: MultiAddress): bool =
++const MaxPausedConnections* = 3
++  ## Maximum peer connections kept while an edge node is paused with `keepReceiving`.
++
++proc isQuic*(ma: MultiAddress): bool =
+   "/quic-v1" in $ma
+ 
+ proc sortQuicFirst(addrs: seq[MultiAddress]): seq[MultiAddress] =
+@@ -33,6 +38,7 @@ proc sortQuicFirst(addrs: seq[MultiAddress]): seq[MultiAddress] =
+   return quicAddrs & otherAddrs
+ 
+ const DialCancelled = "dial cancelled: the node is stopping or paused"
++const DialOverCap = "dial refused: the paused node holds its most connections"
+ 
+ type
+   DeliveryDialer* = ref object of Dialer
+@@ -41,6 +47,11 @@ type
+     aborted: bool
+     abortEvent: AsyncEvent
+     activeDials: seq[FutureBase]
++    conns: ConnManager
++    connCap: int ## 0 when no connection cap is active.
++    capExemptProtos: seq[string]
++    quicDisabled: bool
++      ## True during `keepReceiving` pause so idle sockets avoid 15 s QUIC pings.
+ 
+   QuicDialBudget = ref object of Transport
+     ## Dialer view of QUIC transport that bounds only the outgoing handshake.
+@@ -52,6 +63,8 @@ type
+ method handles*(
+     self: QuicDialBudget, address: MultiAddress
+ ): bool {.gcsafe, raises: [].} =
++  if not self.dialer.isNil() and self.dialer.quicDisabled:
++    return false
+   self.quic.handles(address)
+ 
+ method dial*(
+@@ -63,6 +76,8 @@ method dial*(
+ ): Future[RawConn] {.async: (raises: [transport.TransportError, CancelledError]).} =
+   if not self.dialer.isNil() and self.dialer.aborted:
+     raise newException(TransportDialError, DialCancelled)
++  if not self.dialer.isNil() and self.dialer.quicDisabled:
++    raise newException(TransportDialError, "quic dial disabled while paused")
+   # An inbound-direction dial is DCUtR's hole punch, which loops until DCUtR
+   # cancels it.
+   if dir != Direction.Out:
+@@ -98,6 +113,7 @@ proc install*(
+     )
+   )
+   dialer.abortEvent = newAsyncEvent()
++  dialer.conns = switch.connManager
+   for b in budgets:
+     b.dialer = dialer
+   switch.dialer = dialer
+@@ -141,6 +157,48 @@ proc resumeDials*(switch: Switch) =
+     let dialer = DeliveryDialer(switch.dialer)
+     dialer.aborted = false
+     dialer.abortEvent.clear()
++    dialer.connCap = 0
++    dialer.capExemptProtos = @[]
++
++proc capConnections*(switch: Switch, maxConns: int, exemptProtos: seq[string]) =
++  ## Refuses dials that open a new connection once `maxConns` peers are connected.
++  ## Dials for `exemptProtos` or to an already-connected peer are still allowed.
++  if switch.dialer of DeliveryDialer:
++    let dialer = DeliveryDialer(switch.dialer)
++    dialer.connCap = maxConns
++    dialer.capExemptProtos = exemptProtos
++
++proc uncapConnections*(switch: Switch) =
++  if switch.dialer of DeliveryDialer:
++    let dialer = DeliveryDialer(switch.dialer)
++    dialer.connCap = 0
++    dialer.capExemptProtos = @[]
++
++proc disableQuicDials*(switch: Switch, disabled: bool) =
++  ## Disables outgoing QUIC dials while `keepReceiving` pause is active.
++  if switch.dialer of DeliveryDialer:
++    DeliveryDialer(switch.dialer).quicDisabled = disabled
++
++proc overCap(
++    self: DeliveryDialer, peerId: Opt[PeerId], protos: openArray[string]
++): bool =
++  if self.connCap <= 0 or self.conns.isNil():
++    return false
++  if peerId.isSome() and self.conns.connCount(peerId.get()) > 0:
++    return false
++  if protos.anyIt(it in self.capExemptProtos):
++    return false
++  return self.conns.connectedPeers().len >= self.connCap
++
++proc extractPeerId(address: MultiAddress): Opt[PeerId] =
++  let (pid, _) = parseFullAddress(address).valueOr:
++    return Opt.none(PeerId)
++  return Opt.some(pid)
++
++proc orderDialAddrs(self: DeliveryDialer, addrs: seq[MultiAddress]): seq[MultiAddress] =
++  if self.quicDisabled:
++    return addrs.filterIt(not it.isQuic())
++  return sortQuicFirst(addrs)
+ 
+ func dialsAborted*(switch: Switch): bool =
+   ## True from `abortDials` until `resumeDials`.
+@@ -208,8 +266,10 @@ method connect*(
+ ) {.async: (raises: [DialFailedError, CancelledError]).} =
+   if self.aborted:
+     raise newException(DialFailedError, DialCancelled)
++  if self.overCap(Opt.some(peerId), []):
++    raise newException(DialFailedError, DialOverCap)
+   let dial = procCall Dialer(self).connect(
+-    peerId, sortQuicFirst(addrs), forceDial, reuseConnection, dir, bypassBackoff
++    peerId, self.orderDialAddrs(addrs), forceDial, reuseConnection, dir, bypassBackoff
+   )
+   if not await self.finishesBeforeAbort(dial):
+     raise newException(DialFailedError, DialCancelled)
+@@ -220,6 +280,10 @@ method connect*(
+ ): Future[PeerId] {.async: (raises: [DialFailedError, CancelledError]).} =
+   if self.aborted:
+     raise newException(DialFailedError, DialCancelled)
++  if self.overCap(extractPeerId(address), []):
++    raise newException(DialFailedError, DialOverCap)
++  if self.quicDisabled and address.isQuic():
++    raise newException(DialFailedError, "quic dial disabled while paused")
+   let dial = procCall Dialer(self).connect(address, allowUnknownPeerId)
+   if not await self.finishesBeforeAbort(dial):
+     raise newException(DialFailedError, DialCancelled)
+@@ -230,6 +294,8 @@ method dial*(
+ ): Future[Stream] {.async: (raises: [DialFailedError, CancelledError]).} =
+   if self.aborted:
+     raise newException(DialFailedError, DialCancelled)
++  if self.overCap(Opt.some(peerId), protos):
++    raise newException(DialFailedError, DialOverCap)
+   let dial = procCall Dialer(self).dial(peerId, protos)
+   return await self.finishStreamBeforeAbort(dial)
+ 
+@@ -242,5 +308,8 @@ method dial*(
+ ): Future[Stream] {.async: (raises: [DialFailedError, CancelledError]).} =
+   if self.aborted:
+     raise newException(DialFailedError, DialCancelled)
+-  let dial = procCall Dialer(self).dial(peerId, sortQuicFirst(addrs), protos, forceDial)
++  if self.overCap(Opt.some(peerId), protos):
++    raise newException(DialFailedError, DialOverCap)
++  let dial =
++    procCall Dialer(self).dial(peerId, self.orderDialAddrs(addrs), protos, forceDial)
+   return await self.finishStreamBeforeAbort(dial)
+diff --git a/logos_delivery/waku/node/health_monitor/node_health_monitor.nim b/logos_delivery/waku/node/health_monitor/node_health_monitor.nim
+index 36518be4..24ad9ce9 100644
+--- a/logos_delivery/waku/node/health_monitor/node_health_monitor.nim
++++ b/logos_delivery/waku/node/health_monitor/node_health_monitor.nim
+@@ -69,6 +69,7 @@ type NodeHealthMonitor* = ref object
+   rlnReadinessListener: EventRlnReadinessChangeListener
+   paused: bool
+     ## True while transport is paused; protocol health checks report NOT_READY.
++  loopsPaused: bool ## True while periodic loops are paused during keep-receiving mode.
+   eventLoopLagExceeded: bool
+     ## set to true when the chronos event loop lag exceeds the severe threshold,
+     ## causing the node health to be reported as EVENT_LOOP_LAGGING until lag recovers.
+@@ -138,7 +139,7 @@ proc getRlnRelayHealth(hm: NodeHealthMonitor): Future[ProtocolHealth] {.async.}
+   var p = ProtocolHealth.init(WakuProtocol.RlnRelayProtocol)
+   let plugin = hm.node.rlnPlugin.valueOr:
+     return p.notMounted()
+-  if hm.paused:
++  if hm.paused or (hm.loopsPaused and not plugin.pause.isNil()):
+     return p.notReady("Node is paused")
+   if plugin.isReady.isNil():
+     return p.notReady("The mounted RLN backend does not report its readiness")
+@@ -346,7 +347,7 @@ proc hasMixExit(hm: NodeHealthMonitor): bool =
+ 
+ proc getMixHealth(hm: NodeHealthMonitor): ProtocolHealth =
+   var p = ProtocolHealth.init(WakuProtocol.MixProtocol)
+-  if hm.paused and not isNil(hm.node.wakuMix):
++  if not isNil(hm.node.wakuMix) and (hm.paused or not hm.node.wakuMix.started):
+     hm.strength[WakuProtocol.MixProtocol] = 0
+     return p.notReady("Node is paused")
+   hm.strength[WakuProtocol.MixProtocol] = hm.node.getMixNodePoolSize()
+@@ -801,8 +802,16 @@ proc onMixPoolChange(hm: NodeHealthMonitor) =
+     return
+   hm.healthUpdateEvent.fire()
+ 
+-proc startHealthMonitor*(hm: NodeHealthMonitor): Result[void, string] =
+-  hm.onlineMonitor.startOnlineMonitor()
++proc startHealthMonitor*(
++    hm: NodeHealthMonitor, periodicLoops = true
++): Result[void, string] =
++  ## Starts health monitoring listeners and `healthLoop`.
++  ## `periodicLoops` is true by default.
++  hm.loopsPaused = not periodicLoops
++  if periodicLoops:
++    hm.onlineMonitor.startOnlineMonitor()
++  else:
++    hm.onlineMonitor.setPausedWithoutProbes()
+ 
+   if isNil(hm.node.peerManager):
+     return err("startHealthMonitor: no node peerManager to monitor")
+@@ -853,18 +862,60 @@ proc startHealthMonitor*(hm: NodeHealthMonitor): Result[void, string] =
+   hm.healthUpdateEvent.fire()
+ 
+   hm.healthLoopFut = hm.healthLoop()
+-  hm.eventLoopMonitorFut = eventLoopMonitorLoop(
+-    proc(lagTooHigh: bool) {.gcsafe, raises: [].} =
+-      hm.eventLoopLagExceeded = lagTooHigh
+-      hm.healthUpdateEvent.fire()
+-  )
++  if periodicLoops:
++    hm.eventLoopMonitorFut = eventLoopMonitorLoop(
++      proc(lagTooHigh: bool) {.gcsafe, raises: [].} =
++        hm.eventLoopLagExceeded = lagTooHigh
++        hm.healthUpdateEvent.fire()
++    )
++
++    hm.startKeepalive().isOkOr:
++      return err("startHealthMonitor: failed starting keep alive: " & error)
++
++  return ok()
++
++proc pausePeriodicLoops*(hm: NodeHealthMonitor) {.async: (raises: []).} =
++  ## Stops periodic keepalive, DNS online probes, and event-loop lag timers.
++  ## Keeps event-driven protocol health updates active while receiving continues.
++  hm.loopsPaused = true
++  if not isNil(hm.onlineMonitor):
++    await hm.onlineMonitor.pauseOnlineMonitor()
++
++  if not isNil(hm.keepAliveFut):
++    await hm.keepAliveFut.cancelAndWait()
++    hm.keepAliveFut = nil
++
++  if not isNil(hm.eventLoopMonitorFut):
++    await hm.eventLoopMonitorFut.cancelAndWait()
++    hm.eventLoopMonitorFut = nil
++
++  hm.eventLoopLagExceeded = false
++
++proc resumePeriodicLoops*(hm: NodeHealthMonitor): Result[void, string] =
++  ## Restarts the periodic loops stopped by `pausePeriodicLoops`.
++  hm.loopsPaused = false
++  if not isNil(hm.onlineMonitor):
++    hm.onlineMonitor.startOnlineMonitor()
++
++  if isNil(hm.eventLoopMonitorFut) or hm.eventLoopMonitorFut.finished():
++    hm.eventLoopMonitorFut = eventLoopMonitorLoop(
++      proc(lagTooHigh: bool) {.gcsafe, raises: [].} =
++        hm.eventLoopLagExceeded = lagTooHigh
++        if not isNil(hm.healthUpdateEvent):
++          hm.healthUpdateEvent.fire()
++    )
++
++  if isNil(hm.keepAliveFut) or hm.keepAliveFut.finished():
++    hm.startKeepalive().isOkOr:
++      return err("resumePeriodicLoops: failed starting keep alive: " & error)
+ 
+-  hm.startKeepalive().isOkOr:
+-    return err("startHealthMonitor: failed starting keep alive: " & error)
++  if not isNil(hm.healthUpdateEvent):
++    hm.healthUpdateEvent.fire()
+ 
+   return ok()
+ 
+ proc stopHealthMonitor*(hm: NodeHealthMonitor) {.async: (raises: []).} =
++  hm.loopsPaused = false
+   if not isNil(hm.onlineMonitor):
+     await hm.onlineMonitor.stopOnlineMonitor()
+ 
+diff --git a/logos_delivery/waku/node/health_monitor/online_monitor.nim b/logos_delivery/waku/node/health_monitor/online_monitor.nim
+index d20998f1..52082955 100644
+--- a/logos_delivery/waku/node/health_monitor/online_monitor.nim
++++ b/logos_delivery/waku/node/health_monitor/online_monitor.nim
+@@ -16,6 +16,7 @@ type
+     networkConnLoopHandle: Future[void] # node: WakuNode
+     peerStore: PeerStore
+     online: bool
++    paused: bool
+ 
+ proc checkInternetConnectivity(
+     nameServerIps: seq[IpAddress], timeout = 2.seconds
+@@ -70,11 +71,30 @@ proc networkConnectivityLoop(self: OnlineMonitor): Future[void] {.async.} =
+ 
+ proc startOnlineMonitor*(self: OnlineMonitor) =
+   ## A no-op on a running monitor.
++  if self.paused:
++    self.paused = false
++    let nowOnline = not self.peerStore.isNil() and self.peerStore.hasConnectedPeers()
++    if nowOnline != self.online:
++      self.online = nowOnline
++      for observer in self.onlineStateObservers:
++        observer(nowOnline)
+   if not self.networkConnLoopHandle.isNil() and not self.networkConnLoopHandle.finished():
+     return
+   self.networkConnLoopHandle = self.networkConnectivityLoop()
+ 
++proc setPausedWithoutProbes*(self: OnlineMonitor) =
++  ## Marks the monitor paused without starting the periodic DNS probe loop.
++  self.paused = true
++
++proc pauseOnlineMonitor*(self: OnlineMonitor) {.async: (raises: []).} =
++  ## Stops periodic DNS probes while reporting connected-peer online state.
++  self.paused = true
++  if not self.networkConnLoopHandle.isNil():
++    await self.networkConnLoopHandle.cancelAndWait()
++    self.networkConnLoopHandle = nil
++
+ proc stopOnlineMonitor*(self: OnlineMonitor) {.async: (raises: []).} =
++  self.paused = false
+   if not self.networkConnLoopHandle.isNil():
+     await self.networkConnLoopHandle.cancelAndWait()
+     self.networkConnLoopHandle = nil
+@@ -92,6 +112,8 @@ proc addOnlineStateObserver*(self: OnlineMonitor, observer: OnOnlineStateChange)
+     self.onlineStateObservers.add(observer)
+ 
+ proc amIOnline*(self: OnlineMonitor): bool =
++  if self.paused:
++    return not self.peerStore.isNil() and self.peerStore.hasConnectedPeers()
+   return self.online
+ 
+ proc init*(T: type OnlineMonitor, dnsNameServers: seq[IpAddress]): OnlineMonitor =
+diff --git a/logos_delivery/waku/node/peer_manager/peer_manager.nim b/logos_delivery/waku/node/peer_manager/peer_manager.nim
+index b3a3288d..02b7cf6f 100644
+--- a/logos_delivery/waku/node/peer_manager/peer_manager.nim
++++ b/logos_delivery/waku/node/peer_manager/peer_manager.nim
+@@ -1696,6 +1696,19 @@ proc stopStaticPeersRedial*(pm: PeerManager) {.async: (raises: []).} =
+     await pm.staticRedialLoopHandle.cancelAndWait()
+     pm.staticRedialLoopHandle = nil
+ 
++proc pauseLoops*(pm: PeerManager) {.async: (raises: []).} =
++  ## Stops periodic maintenance loops while preserving static peer protection tags.
++  pm.started = false
++  if not pm.relayConnectivityHandle.isNil():
++    await pm.relayConnectivityHandle.cancelAndWait()
++    pm.relayConnectivityHandle = nil
++  if not pm.prunePeerStoreHandle.isNil():
++    await pm.prunePeerStoreHandle.cancelAndWait()
++    pm.prunePeerStoreHandle = nil
++  if not pm.logAndMetricsHandle.isNil():
++    await pm.logAndMetricsHandle.cancelAndWait()
++    pm.logAndMetricsHandle = nil
++
+ proc stop*(pm: PeerManager) =
+   pm.started = false
+   if not pm.relayConnectivityHandle.isNil():
+diff --git a/logos_delivery/waku/node/subscription_manager.nim b/logos_delivery/waku/node/subscription_manager.nim
+index c1ea40be..36900309 100644
+--- a/logos_delivery/waku/node/subscription_manager.nim
++++ b/logos_delivery/waku/node/subscription_manager.nim
+@@ -1,6 +1,6 @@
+ import std/[sequtils, sets, tables], chronos, chronicles, metrics, results
+ 
+-import libp2p/[peerid, peerinfo]
++import libp2p/[peerid, peerinfo, connmanager, muxers/muxer, transports/quictransport]
+ import brokers/broker_context
+ 
+ import
+@@ -8,6 +8,7 @@ import
+     waku_core,
+     waku_core/topics/sharding,
+     node/waku_node,
++    node/boot_time_sleep,
+     node/delivery_dialer,
+     node/node_telemetry,
+     waku_relay,
+@@ -132,6 +133,8 @@ proc doRelayUnsubscribe(node: WakuNode, shard: PubsubTopic): bool =
+ const EdgeFilterLoopInterval = chronos.seconds(30)
+   ## Interval for the edge filter health ping loop, and for the new
+   ## reconciliation of a shard with too few filter peers.
++const EdgeFilterPausedPingInterval = chronos.seconds(180)
++  ## Interval of filter pings on `CLOCK_BOOTTIME` while paused with `keepReceiving`.
+ const EdgeFilterSubLoopDebounce = chronos.seconds(1)
+   ## Debounce delay to coalesce rapid-fire wakeups into a single reconciliation pass.
+ const EdgeFilterFailedPeerTtl = chronos.minutes(2)
+@@ -142,8 +145,16 @@ proc new*(T: type SubscriptionManager, node: WakuNode): T =
+     node: node,
+     shards: initTable[PubsubTopic, ShardSubscription](),
+     edgeFilterSubStates: initTable[PubsubTopic, EdgeFilterSubState](),
++    lastSyncedFilterTopics: initTable[PubsubTopic, HashSet[ContentTopic]](),
+     edgeFilterWakeup: newAsyncEvent(),
++    edgeFilterImmediateWake: newAsyncEvent(),
++    edgeFilterPassEnd: newAsyncEvent(),
++    pausedPingLock: newAsyncLock(),
++    activePausedFloor: Opt.none(Moment),
++    lastPausedEvictedPeers: initHashSet[PeerId](),
++    pausedDialedPeers: initHashSet[PeerId](),
+     edgeFilterLoopInterval: EdgeFilterLoopInterval,
++    edgeFilterPausedPingInterval: EdgeFilterPausedPingInterval,
+     edgeFilterSubLoopDebounce: EdgeFilterSubLoopDebounce,
+     edgeFilterFailedPeerTtl: EdgeFilterFailedPeerTtl,
+   )
+@@ -180,6 +191,16 @@ proc edgeFilterPeerCount*(self: SubscriptionManager, shard: PubsubTopic): int =
+     return state.peers.len
+   return 0
+ 
++proc edgeFilterPeerIds*(self: SubscriptionManager): HashSet[PeerId] =
++  ## Returns the filter service peers currently holding or taking a subscription.
++  var ids = initHashSet[PeerId]()
++  for state in self.edgeFilterSubStates.values:
++    for peer in state.peers:
++      ids.incl(peer.peerId)
++    for peerId in state.pendingPeers:
++      ids.incl(peerId)
++  return ids
++
+ proc reportedShardHealth(self: SubscriptionManager, shard: PubsubTopic): TopicHealth =
+   ## The stored health of `shard`, which the health loops compare a new
+   ## health with. `UNHEALTHY` when the node stores none.
+@@ -376,6 +397,8 @@ proc subscribeConfiguredShards*(
+ 
+ const EdgeFilterPingTimeout = chronos.seconds(5)
+   ## Timeout for a filter ping health check.
++const EdgeFilterResubscribeTimeout = chronos.seconds(20)
++  ## Longest wait for replacement filter subscribes during a paused check.
+ const MaxStaticFilterPeerTries = 3
+   ## The maximum number of failed tries to filter-subscribe a shard through the
+   ## configured filter peer, at each tick of `edgeFilterConnectionLoop`.
+@@ -395,8 +418,11 @@ proc pruneFailedPeers(
+ ) =
+   let peerStore = self.node.peerManager.switch.peerStore
+   for peerId in toSeq(state.failedPeers.keys):
+-    if now - state.failedPeers.getOrDefault(peerId) >= self.edgeFilterFailedPeerTtl or
+-        not peerStore.peerExists(peerId):
++    let failedAt = state.failedPeers.getOrDefault(peerId)
++    if (
++      now - failedAt >= self.edgeFilterFailedPeerTtl and
++      (self.activePausedFloor.isNone() or failedAt < self.activePausedFloor.get())
++    ) or not peerStore.peerExists(peerId):
+       state.failedPeers.del(peerId)
+ 
+ proc updateShardHealth(
+@@ -424,9 +450,11 @@ proc removePeer(self: SubscriptionManager, shard: PubsubTopic, peerId: PeerId) =
+     let peer = state.peers[idx]
+     state.peers.del(idx)
+     self.updateShardHealth(shard, state[])
+-    self.edgeFilterWakeup.fire()
++    if not isNil(self.edgeFilterConnectionLoopFut) or self.activePausedFloor.isSome():
++      self.edgeFilterWakeup.fire()
+ 
+-    if not self.node.wakuFilterClient.isNil() and not self.node.switch.dialsAborted():
++    if not self.node.wakuFilterClient.isNil() and not self.node.switch.dialsAborted() and
++        self.node.peerManager.switch.peerStore.isConnected(peer.peerId):
+       self.shards.withValue(shard, sub):
+         let ct = toSeq(sub.contentTopics)
+         if ct.len > 0:
+@@ -487,12 +515,16 @@ proc syncFilterDeltas(
+     removed: seq[ContentTopic],
+ ) {.async.} =
+   ## Push content topic changes (adds/removes) to an already-tracked peer.
+-  if added.len > 0:
+-    if not await self.sendChunkedFilterRpc(peer, shard, added, FilterSubscribe):
+-      return
++  try:
++    if added.len > 0:
++      if not await self.sendChunkedFilterRpc(peer, shard, added, FilterSubscribe):
++        return
+ 
+-  if removed.len > 0:
+-    discard await self.sendChunkedFilterRpc(peer, shard, removed, FilterUnsubscribe)
++    if removed.len > 0:
++      discard await self.sendChunkedFilterRpc(peer, shard, removed, FilterUnsubscribe)
++  except CancelledError as exc:
++    self.removePeer(shard, peer.peerId)
++    raise exc
+ 
+ proc countStaticFilterPeerFailure(
+     self: SubscriptionManager, remotePeerId: PeerId, shard: PubsubTopic
+@@ -520,7 +552,17 @@ proc countStaticFilterPeerFailure(
+         peer = remotePeerId,
+         attempt = state.staticFilterPeerTries,
+         maxAttempts = MaxStaticFilterPeerTries
+-      self.edgeFilterWakeup.fire()
++      if not isNil(self.edgeFilterConnectionLoopFut) or self.activePausedFloor.isSome():
++        self.edgeFilterWakeup.fire()
++
++func isPeerTrackedOrPendingOnAnyShard(self: SubscriptionManager, peerId: PeerId): bool =
++  for state in self.edgeFilterSubStates.values:
++    if peerId in state.pendingPeers:
++      return true
++    for tracked in state.peers:
++      if tracked.peerId == peerId:
++        return true
++  return false
+ 
+ proc subscribeFilterPeer(
+     self: SubscriptionManager,
+@@ -533,8 +575,13 @@ proc subscribeFilterPeer(
+   self.edgeFilterSubStates.withValue(shard, state):
+     state.pendingPeers.incl(peer.peerId)
+ 
++  let wasConnected = self.node.peerManager.switch.peerStore.isConnected(peer.peerId)
++  if self.activePausedFloor.isSome():
++    self.pausedDialedPeers.incl(peer.peerId)
+   try:
+     if not await self.sendChunkedFilterRpc(peer, shard, contentTopics, FilterSubscribe):
++      if wasConnected and self.activePausedFloor.isSome():
++        self.lastPausedEvictedPeers.incl(peer.peerId)
+       self.countStaticFilterPeerFailure(peer.peerId, shard)
+       return
+ 
+@@ -556,81 +603,6 @@ proc subscribeFilterPeer(
+     self.edgeFilterSubStates.withValue(shard, state):
+       state.pendingPeers.excl(peer.peerId)
+ 
+-proc edgeFilterConnectionLoop(self: SubscriptionManager) {.async.} =
+-  ## Periodically pings all tracked filter service peers to verify they are
+-  ## still alive at the application layer. Peers that fail the ping are removed.
+-  ## It also wakes `edgeFilterSubLoop` when a shard has too few filter peers.
+-  while true:
+-    await sleepAsync(self.edgeFilterLoopInterval)
+-
+-    if self.node.wakuFilterClient.isNil():
+-      debug "filter client is nil within edge filter connection loop"
+-      continue
+-
+-    var connected = initTable[PeerId, RemotePeerInfo]()
+-    for state in self.edgeFilterSubStates.values:
+-      for peer in state.peers:
+-        if self.node.peerManager.switch.peerStore.isConnected(peer.peerId):
+-          connected[peer.peerId] = peer
+-
+-    var alive = initHashSet[PeerId]()
+-    var droppedSubscription = initHashSet[PeerId]()
+-
+-    if connected.len > 0:
+-      var pingTasks: seq[EdgeFilterPingTask]
+-      for peer in connected.values:
+-        pingTasks.add(
+-          EdgeFilterPingTask(
+-            peerId: peer.peerId,
+-            fut: self.node.wakuFilterClient.ping(peer, Opt.some(EdgeFilterPingTimeout)),
+-          )
+-        )
+-
+-      try:
+-        await allFutures(pingTasks.mapIt(it.fut))
+-      finally:
+-        await cancelAndWait(pingTasks.mapIt(it.fut))
+-
+-      for task in pingTasks:
+-        if task.fut.completed():
+-          let res = task.fut.read()
+-          if res.isOk():
+-            alive.incl(task.peerId)
+-          elif res.error.kind == filter_common.FilterSubscribeErrorKind.NOT_FOUND:
+-            # The peer answered and merely no longer holds our subscription;
+-            # re-subscribe without demoting it behind unconnected peers.
+-            droppedSubscription.incl(task.peerId)
+-
+-    var changed = false
+-    var tooFewPeers = false
+-    let now = Moment.now()
+-    for shard, state in self.edgeFilterSubStates.mpairs:
+-      for peer in state.peers:
+-        if peer.peerId in connected and peer.peerId notin alive and
+-            peer.peerId notin droppedSubscription:
+-          state.failedPeers[peer.peerId] = now
+-      let oldLen = state.peers.len
+-      state.peers.keepItIf(it.peerId notin connected or alive.contains(it.peerId))
+-
+-      # Prune expired failures and peers evicted from the peer store.
+-      self.pruneFailedPeers(state, now)
+-
+-      if state.peers.len < oldLen:
+-        changed = true
+-        self.updateShardHealth(shard, state)
+-        trace "Edge Filter health degraded by Ping failure",
+-          shard = shard, new = state.currentHealth
+-
+-      # A shard with too few peers gets a new reconciliation, so the edge retries
+-      # a filter peer that starts later, such as the configured one. Each such
+-      # tick gives the configured peer its tries again.
+-      if state.peers.len < HealthyThreshold:
+-        tooFewPeers = true
+-        state.staticFilterPeerTries = 0
+-
+-    if changed or tooFewPeers:
+-      self.edgeFilterWakeup.fire()
+-
+ proc missesShard(
+     self: SubscriptionManager, remotePeerId: PeerId, pubsubTopic: PubsubTopic
+ ): bool =
+@@ -750,19 +722,176 @@ proc selectFilterCandidates(
+     candidates.setLen(needed)
+   return candidates
+ 
++proc availableFilterCandidates(
++    self: SubscriptionManager,
++    shard: PubsubTopic,
++    state: var EdgeFilterSubState,
++    needed: int,
++): seq[RemotePeerInfo] =
++  if needed <= 0:
++    return @[]
++  self.pruneFailedPeers(state, Moment.now())
++  var excluded: HashSet[PeerId]
++  for p in state.peers:
++    excluded.incl(p.peerId)
++  for p in state.pendingPeers:
++    excluded.incl(p)
++  if self.activePausedFloor.isSome() or isNil(self.edgeFilterConnectionLoopFut):
++    for failedId in state.failedPeers.keys:
++      excluded.incl(failedId)
++  let staticPeer = self.staticFilterPeer(shard, state, excluded)
++  if staticPeer.isNone():
++    self.node.peerManager.serviceSlots.withValue(
++      filter_common.WakuFilterSubscribeCodec, slot
++    ):
++      excluded.incl(slot[].peerId)
++  return self.selectFilterCandidates(shard, excluded, needed, staticPeer)
++
++proc pingEdgeFilterPeers(
++    self: SubscriptionManager, clearFailedFirst = false
++) {.async: (raises: [CancelledError]).} =
++  ## Pings tracked filter service peers and removes peers that fail the ping.
++  ## `clearFailedFirst` is false by default.
++  ## Wakes `edgeFilterSubLoop` when a peer dropped or a shard has too few peers.
++  if self.node.wakuFilterClient.isNil():
++    debug "Filter client is nil within edge filter connection loop"
++    return
++
++  if clearFailedFirst:
++    self.lastPausedEvictedPeers.clear()
++    for state in self.edgeFilterSubStates.mvalues:
++      state.failedPeers.clear()
++
++  var connected = initTable[PeerId, RemotePeerInfo]()
++  for state in self.edgeFilterSubStates.values:
++    for peer in state.peers:
++      if self.node.peerManager.switch.peerStore.isConnected(peer.peerId):
++        connected[peer.peerId] = peer
++
++  var alive = initHashSet[PeerId]()
++  var droppedSubscription = initHashSet[PeerId]()
++  var deadMuxers = initHashSet[PeerId]()
++
++  if connected.len > 0:
++    var pingTasks: seq[EdgeFilterPingTask]
++    for peer in connected.values:
++      pingTasks.add(
++        EdgeFilterPingTask(
++          peerId: peer.peerId,
++          fut: self.node.wakuFilterClient.ping(peer, Opt.some(EdgeFilterPingTimeout)),
++        )
++      )
++
++    try:
++      await allFutures(pingTasks.mapIt(it.fut))
++    finally:
++      await cancelAndWait(pingTasks.mapIt(it.fut))
++
++    for task in pingTasks:
++      if not task.fut.completed():
++        continue
++      let pingRes = task.fut.value()
++      if pingRes.isOk():
++        alive.incl(task.peerId)
++      elif pingRes.error.kind == filter_common.FilterSubscribeErrorKind.NOT_FOUND:
++        # Responsive peer dropped an expired subscription; allow immediate resubscribe.
++        droppedSubscription.incl(task.peerId)
++      elif clearFailedFirst and
++          pingRes.error.kind in {
++            filter_common.FilterSubscribeErrorKind.PEER_DIAL_FAILURE,
++            filter_common.FilterSubscribeErrorKind.BAD_RESPONSE,
++            filter_common.FilterSubscribeErrorKind.SERVICE_UNAVAILABLE,
++            filter_common.FilterSubscribeErrorKind.UNKNOWN,
++          }:
++        deadMuxers.incl(task.peerId)
++
++  let now = Moment.now()
++  var changed = false
++  var tooFewPeers = false
++  for shard, state in self.edgeFilterSubStates.mpairs:
++    let oldLen = state.peers.len
++    for peer in state.peers:
++      if peer.peerId in connected and peer.peerId notin alive and
++          peer.peerId notin droppedSubscription:
++        state.failedPeers[peer.peerId] = now
++    state.peers.keepItIf(
++      (
++        it.peerId notin connected and
++        self.node.peerManager.switch.peerStore.isConnected(it.peerId)
++      ) or alive.contains(it.peerId)
++    )
++    self.pruneFailedPeers(state, now)
++
++    if state.peers.len < oldLen:
++      changed = true
++      self.updateShardHealth(shard, state)
++      trace "Edge Filter health degraded by Ping failure",
++        shard = shard, new = state.currentHealth
++
++  if clearFailedFirst:
++    for peerId in connected.keys:
++      if peerId notin alive and peerId notin droppedSubscription and
++          not self.isPeerTrackedOrPendingOnAnyShard(peerId):
++        deadMuxers.incl(peerId)
++
++  if deadMuxers.len > 0:
++    for peerId in deadMuxers:
++      self.lastPausedEvictedPeers.incl(peerId)
++      try:
++        await self.node.peerManager.disconnectNode(peerId)
++      except CancelledError as exc:
++        raise exc
++      except CatchableError as exc:
++        debug "Failed to disconnect unresponsive filter peer",
++          peerId = shortLog(peerId), error = exc.msg
++
++  for shard, state in self.edgeFilterSubStates.mpairs:
++    if state.peers.len < HealthyThreshold:
++      state.staticFilterPeerTries = 0
++      if not clearFailedFirst:
++        tooFewPeers = true
++      elif self.shards.getOrDefault(shard).contentTopics.len > 0:
++        let needed = max(0, HealthyThreshold - state.peers.len - state.pending.len)
++        if self.availableFilterCandidates(shard, state, needed).len > 0:
++          tooFewPeers = true
++
++  if changed or tooFewPeers:
++    self.edgeFilterWakeup.fire()
++
++proc edgeFilterConnectionLoop(self: SubscriptionManager) {.async.} =
++  ## Runs `pingEdgeFilterPeers` at each `edgeFilterLoopInterval`.
++  while true:
++    await sleepAsync(self.edgeFilterLoopInterval)
++    if self.pausedPingLock.tryAcquire():
++      try:
++        await self.pingEdgeFilterPeers()
++      finally:
++        self.pausedPingLock.release2()
++
+ proc edgeFilterSubLoop(self: SubscriptionManager) {.async.} =
+   ## Reconciles filter subscriptions with the desired state from SubscriptionManager.
+-  var lastSynced = initTable[PubsubTopic, HashSet[ContentTopic]]()
++  self.lastSyncedFilterTopics.clear()
+ 
+   while true:
+     await self.edgeFilterWakeup.wait()
+-    await sleepAsync(self.edgeFilterSubLoopDebounce)
++    if not self.edgeFilterImmediateWake.isSet():
++      let debounceFut = sleepAsync(self.edgeFilterSubLoopDebounce)
++      let immediateFut = self.edgeFilterImmediateWake.wait()
++      try:
++        discard await race(FutureBase(debounceFut), FutureBase(immediateFut))
++      finally:
++        if not debounceFut.finished():
++          await noCancel debounceFut.cancelAndWait()
++        if not immediateFut.finished():
++          immediateFut.cancelSoon()
++    self.edgeFilterImmediateWake.clear()
+     self.edgeFilterWakeup.clear()
+     trace "edgeFilterSubLoop: woke up"
+ 
+     if isNil(self.node.wakuFilterClient):
+       trace "edgeFilterSubLoop: wakuFilterClient is nil, skipping"
+       continue
++    inc self.edgeFilterPassesStarted
+ 
+     var newSynced = initTable[PubsubTopic, HashSet[ContentTopic]]()
+     var allShards: HashSet[PubsubTopic]
+@@ -770,7 +899,7 @@ proc edgeFilterSubLoop(self: SubscriptionManager) {.async.} =
+       if sub.contentTopics.len > 0:
+         newSynced[shard] = sub.contentTopics
+         allShards.incl(shard)
+-    for shard in lastSynced.keys:
++    for shard in self.lastSyncedFilterTopics.keys:
+       allShards.incl(shard)
+     for shard in self.edgeFilterSubStates.keys:
+       allShards.incl(shard)
+@@ -789,7 +918,7 @@ proc edgeFilterSubLoop(self: SubscriptionManager) {.async.} =
+       var addedTopics: seq[ContentTopic]
+       var removedTopics: seq[ContentTopic]
+       newSynced.withValue(shard, curr):
+-        lastSynced.withValue(shard, prev):
++        self.lastSyncedFilterTopics.withValue(shard, prev):
+           for t in curr[]:
+             if t notin prev[]:
+               addedTopics.add(t)
+@@ -800,7 +929,7 @@ proc edgeFilterSubLoop(self: SubscriptionManager) {.async.} =
+           for t in curr[]:
+             addedTopics.add(t)
+       do:
+-        lastSynced.withValue(shard, prev):
++        self.lastSyncedFilterTopics.withValue(shard, prev):
+           for t in prev[]:
+             removedTopics.add(t)
+ 
+@@ -833,16 +962,13 @@ proc edgeFilterSubLoop(self: SubscriptionManager) {.async.} =
+           self.updateShardHealth(shard, state[])
+ 
+           let needed = max(0, HealthyThreshold - state.peers.len - state.pending.len)
++          let allowCandidateDial =
++            not isNil(self.edgeFilterConnectionLoopFut) or
++            self.activePausedFloor.isSome() or
++            (addedTopics.len > 0 and state.peers.len == 0)
+ 
+-          if needed > 0:
+-            var tracked: HashSet[PeerId]
+-            for p in state.peers:
+-              tracked.incl(p.peerId)
+-            for p in state.pendingPeers:
+-              tracked.incl(p)
+-            let staticPeer = self.staticFilterPeer(shard, state[], tracked)
+-            let candidates =
+-              self.selectFilterCandidates(shard, tracked, needed, staticPeer)
++          if needed > 0 and allowCandidateDial:
++            let candidates = self.availableFilterCandidates(shard, state[], needed)
+             let toSubscribe = candidates.len
+ 
+             trace "edgeFilterSubLoop: shard reconciliation",
+@@ -882,10 +1008,16 @@ proc edgeFilterSubLoop(self: SubscriptionManager) {.async.} =
+       self.edgeFilterSubStates.withValue(task.shard, state):
+         state.pending.add(fut)
+ 
+-    lastSynced = newSynced
++    self.lastSyncedFilterTopics = newSynced
++    inc self.edgeFilterPassesEnded
++    self.edgeFilterPassEnd.fire()
++    self.edgeFilterPassEnd.clear()
+ 
+-proc startEdgeFilterLoops(self: SubscriptionManager): Result[void, string] =
++proc startEdgeFilterLoops(
++    self: SubscriptionManager, periodicLoops = true
++): Result[void, string] =
+   ## Start the edge filter orchestration loops.
++  ## `periodicLoops` is true by default.
+   ## Caller must ensure this is only called in edge mode (relay nil, filter client present).
+   self.peerEventListener = WakuPeerEvent.listen(
+     self.node.brokerCtx,
+@@ -899,19 +1031,23 @@ proc startEdgeFilterLoops(self: SubscriptionManager): Result[void, string] =
+           state.peers.keepItIf(it.peerId != evt.peerId)
+           if state.peers.len < oldLen:
+             self.updateShardHealth(shard, state)
+-        self.edgeFilterWakeup.fire()
++        if not isNil(self.edgeFilterConnectionLoopFut) or self.activePausedFloor.isSome():
++          self.edgeFilterWakeup.fire()
+       elif evt.kind in
+           {WakuPeerEventKind.EventMetadataUpdated, WakuPeerEventKind.EventIdentified}:
+         # identify lists the peer's protocols after the connection event
+-        self.edgeFilterWakeup.fire(),
++        if not isNil(self.edgeFilterConnectionLoopFut) or self.activePausedFloor.isSome():
++          self.edgeFilterWakeup.fire()
++    ,
+   ).valueOr:
+     return err("Failed to listen to peer events for edge filter: " & error)
+ 
+   self.edgeFilterSubLoopFut = self.edgeFilterSubLoop()
+-  self.edgeFilterConnectionLoopFut = self.edgeFilterConnectionLoop()
+-  if self.shards.len > 0:
+-    # A restarted edge must reconcile its kept subscriptions right away.
+-    self.edgeFilterWakeup.fire()
++  if periodicLoops:
++    self.edgeFilterConnectionLoopFut = self.edgeFilterConnectionLoop()
++    if self.shards.len > 0:
++      # A restarted edge must reconcile its kept subscriptions right away.
++      self.edgeFilterWakeup.fire()
+   return ok()
+ 
+ proc stopEdgeFilterLoops*(self: SubscriptionManager) {.async: (raises: []).} =
+@@ -920,13 +1056,27 @@ proc stopEdgeFilterLoops*(self: SubscriptionManager) {.async: (raises: []).} =
+     # Not started, or stopped already.
+     return
+ 
+-  await self.edgeFilterSubLoopFut.cancelAndWait()
++  let subLoopFut = self.edgeFilterSubLoopFut
+   self.edgeFilterSubLoopFut = nil
++  await subLoopFut.cancelAndWait()
++
++  if not isNil(self.edgeFilterPausedPingLoopFut):
++    let pausedLoopFut = self.edgeFilterPausedPingLoopFut
++    self.edgeFilterPausedPingLoopFut = nil
++    await pausedLoopFut.cancelAndWait()
++
++  if not isNil(self.activePausedPingFut):
++    let pausedPingFut = self.activePausedPingFut
++    self.activePausedPingFut = nil
++    await pausedPingFut.cancelAndWait()
+ 
+   if not isNil(self.edgeFilterConnectionLoopFut):
+     await self.edgeFilterConnectionLoopFut.cancelAndWait()
+     self.edgeFilterConnectionLoopFut = nil
+ 
++  self.edgeFilterPassEnd.fire()
++  self.edgeFilterPassEnd.clear()
++
+   # Snapshot pending futures before awaiting so unsubscribe stays safe.
+   var pending: seq[Future[void]]
+   for fut in self.pendingFilterOps:
+@@ -951,12 +1101,288 @@ proc stopEdgeFilterLoops*(self: SubscriptionManager) {.async: (raises: []).} =
+     state.failedPeers.clear()
+     state.staticFilterPeerTries = 0
+     self.updateShardHealth(shard, state)
++  self.lastSyncedFilterTopics.clear()
++  self.lastPausedEvictedPeers.clear()
++  self.pausedDialedPeers.clear()
++  self.node.switch.uncapConnections()
++  self.node.switch.disableQuicDials(false)
+ 
+   let peerEventListener = self.peerEventListener
+   self.peerEventListener.reset()
+   await WakuPeerEvent.dropListener(self.node.brokerCtx, peerEventListener)
+ 
+-proc start*(self: SubscriptionManager): Result[void, string] =
++proc stopEdgeFilterPings*(self: SubscriptionManager) {.async: (raises: []).} =
++  ## Stops periodic filter pings while keeping filter subscriptions active.
++  if not isNil(self.edgeFilterConnectionLoopFut):
++    await self.edgeFilterConnectionLoopFut.cancelAndWait()
++    self.edgeFilterConnectionLoopFut = nil
++
++proc resumeEdgeFilter*(self: SubscriptionManager): Result[void, string] =
++  ## Restarts edge filter loops after `stopEdgeFilterLoops` or `stopEdgeFilterPings`.
++  if not isNil(self.edgeFilterSubLoopFut):
++    if not isNil(self.edgeFilterPausedPingLoopFut):
++      self.edgeFilterPausedPingLoopFut.cancelSoon()
++      self.edgeFilterPausedPingLoopFut = nil
++    if isNil(self.edgeFilterConnectionLoopFut):
++      self.edgeFilterConnectionLoopFut = self.edgeFilterConnectionLoop()
++    if self.shards.len > 0:
++      self.edgeFilterWakeup.fire()
++    return ok()
++
++  return self.startEdgeFilterLoops()
++
++proc resumeEdgeFilterAsync*(
++    self: SubscriptionManager
++): Future[Result[void, string]] {.async: (raises: []).} =
++  ## Awaits cancellation of the paused ping loop and restores normal filter pings.
++  if not isNil(self.edgeFilterPausedPingLoopFut):
++    let pausedLoopFut = self.edgeFilterPausedPingLoopFut
++    self.edgeFilterPausedPingLoopFut = nil
++    await pausedLoopFut.cancelAndWait()
++  if not isNil(self.activePausedPingFut):
++    let pausedPingFut = self.activePausedPingFut
++    self.activePausedPingFut = nil
++    await pausedPingFut.cancelAndWait()
++  self.node.switch.uncapConnections()
++  self.node.switch.disableQuicDials(false)
++  return self.resumeEdgeFilter()
++
++func activeSubscribedShards(self: SubscriptionManager): seq[PubsubTopic] =
++  var shards: seq[PubsubTopic]
++  for shard, sub in self.shards.pairs:
++    if sub.contentTopics.len > 0:
++      shards.add(shard)
++  return shards
++
++func hasUnsyncedFilterTopics(self: SubscriptionManager): bool =
++  for fut in self.pendingFilterOps:
++    if not fut.finished():
++      return true
++  var activeCount = 0
++  for shard, sub in self.shards.pairs:
++    if sub.contentTopics.len == 0:
++      continue
++    inc activeCount
++    self.lastSyncedFilterTopics.withValue(shard, synced):
++      if synced[] != sub.contentTopics:
++        return true
++    do:
++      return true
++  return activeCount != self.lastSyncedFilterTopics.len
++
++proc shardNeedsPausedPass(self: SubscriptionManager, shard: PubsubTopic): bool =
++  self.edgeFilterSubStates.withValue(shard, state):
++    for fut in state.pending:
++      if not fut.finished():
++        return true
++    let needed = max(0, HealthyThreshold - state.peers.len)
++    return self.availableFilterCandidates(shard, state[], needed).len > 0
++  do:
++    return true
++
++func missingSubscribedShard(self: SubscriptionManager): Opt[PubsubTopic] =
++  for shard in self.activeSubscribedShards():
++    self.edgeFilterSubStates.withValue(shard, state):
++      if state.peers.len == 0:
++        return Opt.some(shard)
++    do:
++      return Opt.some(shard)
++  return Opt.none(PubsubTopic)
++
++proc waitNextEdgeFilterPass(
++    self: SubscriptionManager
++) {.async: (raises: [CancelledError]).} =
++  let targetPass = self.edgeFilterPassesStarted + 1
++  self.edgeFilterImmediateWake.fire()
++  self.edgeFilterWakeup.fire()
++  while self.edgeFilterPassesEnded < targetPass and not isNil(self.edgeFilterSubLoopFut):
++    await self.edgeFilterPassEnd.wait()
++  if isNil(self.edgeFilterSubLoopFut):
++    return
++  var pending: seq[Future[void]]
++  for fut in self.pendingFilterOps:
++    if not fut.finished():
++      pending.add(fut)
++  for state in self.edgeFilterSubStates.values:
++    for fut in state.pending:
++      if not fut.finished():
++        pending.add(fut)
++  if pending.len > 0:
++    try:
++      await allFutures(pending)
++    except CancelledError as exc:
++      await noCancel cancelAndWait(pending)
++      raise exc
++
++proc runPausedPing(self: SubscriptionManager) {.async: (raises: [CancelledError]).} =
++  await self.pingEdgeFilterPeers(clearFailedFirst = true)
++
++proc reconcilePausedShards(
++    self: SubscriptionManager
++) {.async: (raises: [CancelledError]).} =
++  while not isNil(self.edgeFilterSubLoopFut):
++    let shards = self.activeSubscribedShards()
++    let needsDeltaPass = self.hasUnsyncedFilterTopics()
++    if shards.len == 0 and not needsDeltaPass:
++      return
++    if not needsDeltaPass and not shards.anyIt(self.shardNeedsPausedPass(it)):
++      return
++    await self.waitNextEdgeFilterPass()
++
++proc hasQuicConnection(self: SubscriptionManager, peerId: PeerId): bool =
++  for muxer in self.node.switch.connManager.getConnections().getOrDefault(peerId):
++    if muxer.connection of QuicSession:
++      return true
++  return false
++
++proc hasNonQuicAddress(self: SubscriptionManager, peerId: PeerId): bool =
++  for ma in self.node.peerManager.switch.peerStore.getPeer(peerId).addrs:
++    if not ma.isQuic():
++      return true
++  return false
++
++proc disconnectPausedConnections*(
++    self: SubscriptionManager, migrateQuicFilterPeers: bool, dropNonFilterPeers = true
++) {.async: (raises: []).} =
++  ## Drops non-filter peers and optionally QUIC connections before TCP migration.
++  ## `dropNonFilterPeers` is true by default.
++  if not self.node.wakuRelay.isNil():
++    return
++  let filterPeers = self.edgeFilterPeerIds()
++  let (inPeers, outPeers) = self.node.peerManager.connectedPeers()
++  var toDisconnect = initHashSet[PeerId]()
++  for peerId in inPeers:
++    if peerId notin filterPeers:
++      if dropNonFilterPeers or
++          (migrateQuicFilterPeers and self.hasQuicConnection(peerId)):
++        toDisconnect.incl(peerId)
++    elif migrateQuicFilterPeers and self.hasQuicConnection(peerId) and
++        self.hasNonQuicAddress(peerId):
++      toDisconnect.incl(peerId)
++  for peerId in outPeers:
++    if peerId notin filterPeers:
++      if dropNonFilterPeers or
++          (migrateQuicFilterPeers and self.hasQuicConnection(peerId)):
++        toDisconnect.incl(peerId)
++    elif migrateQuicFilterPeers and self.hasQuicConnection(peerId) and
++        self.hasNonQuicAddress(peerId):
++      toDisconnect.incl(peerId)
++  for peerId in toDisconnect:
++    try:
++      await noCancel self.node.peerManager.disconnectNode(peerId)
++    except CatchableError as exc:
++      debug "Failed to disconnect peer during keepReceiving transition",
++        peerId = shortLog(peerId), error = exc.msg
++
++proc disconnectUntrackedPausedDials(self: SubscriptionManager) {.async: (raises: []).} =
++  if not self.node.wakuRelay.isNil() or self.pausedDialedPeers.len == 0:
++    self.pausedDialedPeers.clear()
++    return
++  let dialed = toSeq(self.pausedDialedPeers)
++  self.pausedDialedPeers.clear()
++  for peerId in dialed:
++    if self.node.peerManager.switch.peerStore.isConnected(peerId) and
++        not self.isPeerTrackedOrPendingOnAnyShard(peerId):
++      try:
++        await noCancel self.node.peerManager.disconnectNode(peerId)
++      except CatchableError as exc:
++        debug "Failed to disconnect failed filter candidate",
++          peerId = shortLog(peerId), error = exc.msg
++
++proc runPausedEdgeFilterPass(
++    self: SubscriptionManager, runPing: bool
++) {.async: (raises: [CancelledError]).} =
++  if isNil(self.edgeFilterSubLoopFut):
++    return
++
++  await self.pausedPingLock.acquire()
++  defer:
++    if not isNil(self.edgeFilterSubLoopFut):
++      await noCancel self.disconnectUntrackedPausedDials()
++    self.activePausedFloor = Opt.none(Moment)
++    self.pausedDialedPeers.clear()
++    self.pausedPingLock.release2()
++
++  if isNil(self.edgeFilterSubLoopFut):
++    return
++
++  self.activePausedFloor = Opt.some(Moment.now())
++  self.pausedDialedPeers.clear()
++  if runPing:
++    let pingFut = self.runPausedPing()
++    self.activePausedPingFut = pingFut
++    try:
++      await pingFut
++    finally:
++      if self.activePausedPingFut == pingFut:
++        self.activePausedPingFut = nil
++      if not pingFut.finished():
++        await noCancel pingFut.cancelAndWait()
++    if isNil(self.edgeFilterSubLoopFut):
++      return
++  else:
++    for state in self.edgeFilterSubStates.mvalues:
++      state.staticFilterPeerTries = 0
++
++  let deadline = Moment.now() + EdgeFilterResubscribeTimeout
++  let reconcileFut = self.reconcilePausedShards()
++  var timedOut = false
++  try:
++    if not await reconcileFut.withTimeout(EdgeFilterResubscribeTimeout):
++      timedOut = true
++  finally:
++    if not reconcileFut.finished():
++      await noCancel reconcileFut.cancelAndWait()
++
++  if runPing and not timedOut and not isNil(self.edgeFilterSubLoopFut) and
++      self.missingSubscribedShard().isSome() and self.lastPausedEvictedPeers.len > 0:
++    await noCancel self.disconnectUntrackedPausedDials()
++    let remaining = deadline - Moment.now()
++    if remaining > ZeroDuration:
++      for state in self.edgeFilterSubStates.mvalues:
++        if state.peers.len == 0:
++          for peerId in self.lastPausedEvictedPeers:
++            state.failedPeers.del(peerId)
++          state.staticFilterPeerTries = 0
++      let retryFut = self.reconcilePausedShards()
++      try:
++        discard await retryFut.withTimeout(remaining)
++      finally:
++        if not retryFut.finished():
++          await noCancel retryFut.cancelAndWait()
++
++proc edgeFilterPausedPingLoop(self: SubscriptionManager) {.async.} =
++  ## Runs `CLOCK_BOOTTIME` filter pings while paused with `keepReceiving`.
++  while true:
++    await bootTimeSleep(self.edgeFilterPausedPingInterval)
++    await self.runPausedEdgeFilterPass(runPing = true)
++
++proc enterKeepReceivingEdgeFilter*(
++    self: SubscriptionManager
++) {.async: (raises: [CancelledError]).} =
++  ## Migrates filter subscriptions to TCP, drops other peers, and caps connections.
++  ## Also starts the 180 s `CLOCK_BOOTTIME` filter ping loop.
++  if not self.node.wakuRelay.isNil() or isNil(self.edgeFilterSubLoopFut):
++    return
++  await self.stopEdgeFilterPings()
++  self.node.switch.disableQuicDials(true)
++  self.node.switch.uncapConnections()
++  await self.disconnectPausedConnections(
++    migrateQuicFilterPeers = true, dropNonFilterPeers = false
++  )
++  await self.runPausedEdgeFilterPass(runPing = false)
++  await self.disconnectPausedConnections(
++    migrateQuicFilterPeers = false, dropNonFilterPeers = true
++  )
++  self.node.switch.capConnections(
++    MaxPausedConnections, @[filter_common.WakuFilterSubscribeCodec]
++  )
++  if isNil(self.edgeFilterPausedPingLoopFut) and not isNil(self.edgeFilterSubLoopFut):
++    self.edgeFilterPausedPingLoopFut = self.edgeFilterPausedPingLoop()
++
++proc start*(self: SubscriptionManager, periodicLoops = true): Result[void, string] =
++  ## Registers edge health providers and starts edge filter loops.
++  ## `periodicLoops` is true by default.
+   if not self.ownsEdgeShardHealthProvider:
+     let edgeShardHealthRes = RequestEdgeShardHealth.setProvider(
+       self.node.brokerCtx,
+@@ -990,7 +1416,7 @@ proc start*(self: SubscriptionManager): Result[void, string] =
+   # AND the filter client is mounted (otherwise the loops have nothing
+   # to talk to and just spam "filter client is nil" warnings).
+   if self.node.wakuRelay.isNil() and not self.node.wakuFilterClient.isNil():
+-    return self.startEdgeFilterLoops()
++    return self.startEdgeFilterLoops(periodicLoops = periodicLoops)
+ 
+   return ok()
+ 
+diff --git a/logos_delivery/waku/node/waku_node.nim b/logos_delivery/waku/node/waku_node.nim
+index f89ad1c0..03bbc2da 100644
+--- a/logos_delivery/waku/node/waku_node.nim
++++ b/logos_delivery/waku/node/waku_node.nim
+@@ -17,6 +17,7 @@ import
+   libp2p/nameresolving/nameresolver,
+   libp2p/protocols/ping,
+   libp2p/protocols/connectivity/autonat/types as autonat_types,
++  libp2p/protocols/connectivity/relay/relay as circuit_relay,
+   libp2p/protocols/pubsub/gossipsub,
+   libp2p/protocols/pubsub/rpc/messages,
+   libp2p/builders,
+@@ -237,6 +238,7 @@ type
+       ## The background dial of configured bootstrap and static nodes, or `nil`.
+     storeNodesConnectFut*: Future[void]
+       ## The background dial of the configured store nodes, or `nil`.
++    relayReservationStopped: bool
+ 
+   SubscriptionManager* = ref object of RootObj
+     node*: WakuNode
+@@ -246,12 +248,24 @@ type
+       ## Deprecated: removed once Status's shard migration ends, see
+       ## https://github.com/status-im/status-go/issues/7498.
+     edgeFilterSubStates*: Table[PubsubTopic, EdgeFilterSubState]
++    lastSyncedFilterTopics*: Table[PubsubTopic, HashSet[ContentTopic]]
+     pendingFilterOps*: seq[Future[void]]
+       ## In-flight filter delta and unsubscribe RPCs, separate from peer-add tasks.
+     edgeFilterWakeup*: AsyncEvent
++    edgeFilterImmediateWake*: AsyncEvent
++    edgeFilterPassesStarted*: int
++    edgeFilterPassesEnded*: int
++    edgeFilterPassEnd*: AsyncEvent
++    pausedPingLock*: AsyncLock
++    activePausedPingFut*: Future[void]
++    activePausedFloor*: Opt[Moment]
++    lastPausedEvictedPeers*: HashSet[PeerId]
++    pausedDialedPeers*: HashSet[PeerId]
+     edgeFilterSubLoopFut*: Future[void]
+     edgeFilterConnectionLoopFut*: Future[void]
++    edgeFilterPausedPingLoopFut*: Future[void]
+     edgeFilterLoopInterval*: Duration
++    edgeFilterPausedPingInterval*: Duration
+     edgeFilterSubLoopDebounce*: Duration
+     edgeFilterFailedPeerTtl*: Duration
+     peerEventListener*: WakuPeerEventListener
+@@ -1275,9 +1289,25 @@ proc stopProvidersAndListeners*(node: WakuNode) =
+ 
+ proc stopTransport*(node: WakuNode) {.async.}
+ 
+-proc start*(node: WakuNode) {.async.} =
+-  ## Starts a created Waku Node and
+-  ## all its mounted protocols.
++proc quiesceSwitchPeriodicLoops(node: WakuNode) {.async: (raises: []).} =
++  for service in node.switch.services:
++    await noCancel service.stop(node.switch)
++
++  for holder in node.switch.ms.handlers:
++    if holder.protocol of circuit_relay.Relay and holder.protocol.started:
++      await noCancel holder.protocol.stop()
++      node.relayReservationStopped = true
++
++  privateAccess(AddressManager)
++  if not node.switch.addressManager.verifyFut.isNil():
++    await noCancel node.switch.addressManager.verifyFut.cancelAndWait()
++    node.switch.addressManager.verifyFut = nil
++
++  node.switch.peerStore.close()
++
++proc start*(node: WakuNode, periodicLoops = true) {.async.} =
++  ## Starts a created Waku Node and all its mounted protocols.
++  ## `periodicLoops` is true by default.
+ 
+   logos_delivery_version.set(1, labelValues = [git_version])
+   info "Starting Waku node", version = git_version
+@@ -1290,11 +1320,13 @@ proc start*(node: WakuNode) {.async.} =
+       await noCancel node.stopTransport()
+ 
+   node.switch.resumeDials()
++  if periodicLoops:
++    node.switch.disableQuicDials(false)
+ 
+-  if not node.wakuStoreResume.isNil():
++  if periodicLoops and not node.wakuStoreResume.isNil():
+     await node.wakuStoreResume.start()
+ 
+-  if not node.wakuRendezvousClient.isNil():
++  if periodicLoops and not node.wakuRendezvousClient.isNil():
+     await node.wakuRendezvousClient.start()
+ 
+   if not node.wakuArchive.isNil():
+@@ -1332,19 +1364,26 @@ proc start*(node: WakuNode) {.async.} =
+   node.copyCommittedAddresses()
+   info "Announced addresses resolved", addrs = $node.announcedAddresses
+ 
+-  # Reconnect to known relay peers in the background; it waits a prune backoff
+-  # and must not block startup.
+-  node.relayReconnectFut = node.reconnectRelayPeers()
++  if periodicLoops:
++    # Reconnect to known relay peers in the background without blocking startup.
++    node.relayReconnectFut = node.reconnectRelayPeers()
+ 
+-  # Resume the mix node names that a stop left without an answer.
+-  if not node.mixNodeResolution.isNil() and node.mixNodeResolution.cancelled():
+-    node.mixNodeResolution = node.resolveMixNodeNames()
++    # Resume the mix node names that a stop left without an answer.
++    if not node.mixNodeResolution.isNil() and node.mixNodeResolution.cancelled():
++      node.mixNodeResolution = node.resolveMixNodeNames()
++  else:
++    await noCancel node.quiesceSwitchPeriodicLoops()
++    if not node.wakuKademlia.isNil() and node.wakuKademlia.protocol.started:
++      await noCancel node.wakuKademlia.protocol.stop()
++    if not node.wakuMix.isNil() and node.wakuMix.started:
++      await noCancel node.wakuMix.stop()
+ 
+   node.started = true
+ 
+-  for discovery in node.discoveries:
+-    (await discovery.startDiscoveryCancellable()).isOkOr:
+-      error "failed to start discovery backend", error = error
++  if periodicLoops:
++    for discovery in node.discoveries:
++      (await discovery.startDiscoveryCancellable()).isOkOr:
++        error "Failed to start discovery backend", error = error
+ 
+   if not node.wakuFilterClient.isNil() and not node.filterPushHandlerRegistered:
+     node.wakuFilterClient.registerPushHandler(
+@@ -1355,10 +1394,11 @@ proc start*(node: WakuNode) {.async.} =
+ 
+   node.startProvidersAndListeners()
+ 
+-  node.subscriptionManager.start().isOkOr:
+-    error "failed to start subscription manager", error = error
++  node.subscriptionManager.start(periodicLoops = periodicLoops).isOkOr:
++    error "Failed to start subscription manager", error = error
+ 
+-  if node.rlnPlugin.isSome() and not node.rlnPlugin.get().resume.isNil():
++  if periodicLoops and node.rlnPlugin.isSome() and
++      not node.rlnPlugin.get().resume.isNil():
+     node.rlnPlugin.get().resume()
+ 
+   startComplete = true
+@@ -1407,7 +1447,7 @@ proc stopTransportInternal(node: WakuNode) {.async.} =
+ 
+   for discovery in node.discoveries:
+     (await discovery.stopDiscovery()).isOkOr:
+-      error "failed to stop discovery backend", error = error
++      error "Failed to stop discovery backend", error = error
+ 
+   if node.rlnPlugin.isSome() and not node.rlnPlugin.get().pause.isNil():
+     await node.rlnPlugin.get().pause()
+@@ -1417,6 +1457,16 @@ proc stopTransportInternal(node: WakuNode) {.async.} =
+ 
+   await node.switch.waitAbortedDials()
+ 
++  if node.relayReservationStopped:
++    # TODO: workaround nim-libp2p Relay.stop logs WARN when already stopped.
++    privateAccess(circuit_relay.Relay)
++    for holder in node.switch.ms.handlers:
++      if holder.protocol of circuit_relay.Relay and not holder.protocol.started:
++        let doneFut = newFuture[void]("waku.relayReservationStopped")
++        doneFut.complete()
++        circuit_relay.Relay(holder.protocol).reservationLoop = doneFut
++    node.relayReservationStopped = false
++
+   ## NOTE: This will dispatch gossipsub stop to the WakuRelay.stop method override
+   if node.switchStarted:
+     await node.switch.stop()
+@@ -1446,6 +1496,113 @@ proc stopTransportInternal(node: WakuNode) {.async.} =
+   node.explicitAnnounced = @[]
+   node.enrLearnedEndpoint = Opt.none(DiscoveryEndpoint)
+ 
++proc pauseBackgroundLoops*(node: WakuNode) {.async: (raises: []).} =
++  ## Stops periodic background loops, discovery, RLN sync, Mix, and Switch services.
++  ## Keeps Switch sockets and active filter subscriptions running.
++  node.switch.disableQuicDials(true)
++  await node.subscriptionManager.stopEdgeFilterPings()
++  node.switch.abortDials()
++
++  if not node.relayReconnectFut.isNil():
++    await noCancel node.relayReconnectFut.cancelAndWait()
++    node.relayReconnectFut = nil
++
++  if not node.bootstrapConnectFut.isNil():
++    await noCancel node.bootstrapConnectFut.cancelAndWait()
++    node.bootstrapConnectFut = nil
++
++  if not node.storeNodesConnectFut.isNil():
++    await noCancel node.storeNodesConnectFut.cancelAndWait()
++    node.storeNodesConnectFut = nil
++
++  await node.peerManager.stopStaticPeersRedial()
++
++  if not node.mixNodeResolution.isNil():
++    await noCancel node.mixNodeResolution.cancelAndWait()
++
++  await node.stopRecordAdvertising()
++
++  await node.subscriptionManager.disconnectPausedConnections(
++    migrateQuicFilterPeers = false
++  )
++
++  for discovery in node.discoveries:
++    (await noCancel discovery.stopDiscovery()).isOkOr:
++      error "Failed to stop discovery backend", error = error
++
++  if node.rlnPlugin.isSome() and not node.rlnPlugin.get().pause.isNil():
++    await noCancel node.rlnPlugin.get().pause()
++
++  if not node.wakuMix.isNil() and node.wakuMix.started:
++    await noCancel node.wakuMix.stop()
++
++  await node.quiesceSwitchPeriodicLoops()
++
++  await node.peerManager.pauseLoops()
++
++  if not node.wakuPeerExchangeClient.isNil() and
++      not node.wakuPeerExchangeClient.pxLoopHandle.isNil():
++    await noCancel node.wakuPeerExchangeClient.pxLoopHandle.cancelAndWait()
++    node.wakuPeerExchangeClient.pxLoopHandle = nil
++
++  if not node.wakuRendezvousClient.isNil():
++    await noCancel node.wakuRendezvousClient.stopWait()
++
++  await node.switch.waitAbortedDials()
++  node.switch.resumeDials()
++  node.switch.disableQuicDials(true)
++
++  try:
++    await noCancel node.subscriptionManager.enterKeepReceivingEdgeFilter()
++  except CatchableError as exc:
++    error "Failed to enter keepReceiving filter state", error = exc.msg
++
++proc resumeBackgroundLoops*(
++    node: WakuNode
++): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
++  ## Restarts the node-level services and loops stopped by `pauseBackgroundLoops`.
++  node.switch.uncapConnections()
++  node.switch.disableQuicDials(false)
++  node.switch.peerStore.startAddressPruning()
++
++  privateAccess(AddressManager)
++  if node.switch.addressManager.started and node.switch.addressManager.verifyFut.isNil():
++    node.switch.addressManager.triggerVerification()
++
++  for holder in node.switch.ms.handlers:
++    if holder.protocol of circuit_relay.Relay and not holder.protocol.started:
++      await holder.protocol.start()
++  node.relayReservationStopped = false
++
++  for service in node.switch.services:
++    try:
++      await service.start(node.switch)
++    except CancelledError as exc:
++      raise exc
++    except CatchableError as exc:
++      return err("failed to restart switch service: " & exc.msg)
++
++  if not node.wakuMix.isNil() and not node.wakuMix.started:
++    await node.wakuMix.start()
++
++  if not node.wakuRendezvousClient.isNil():
++    await node.wakuRendezvousClient.start()
++
++  if not node.mixNodeResolution.isNil() and node.mixNodeResolution.cancelled():
++    node.mixNodeResolution = node.resolveMixNodeNames()
++
++  for discovery in node.discoveries:
++    (await discovery.startDiscoveryCancellable()).isOkOr:
++      return err("failed to restart discovery backend: " & error)
++
++  (await noCancel node.subscriptionManager.resumeEdgeFilterAsync()).isOkOr:
++    return err("failed to resume edge filter loops: " & error)
++
++  if node.rlnPlugin.isSome() and not node.rlnPlugin.get().resume.isNil():
++    node.rlnPlugin.get().resume()
++
++  return ok()
++
+ proc stopTransport*(node: WakuNode) {.async.} =
+   ## Stops network I/O, discovery, background loops, and RLN RPC.
+   ## Keeps broker providers, subscriptions, and RLN credentials for restart.
+diff --git a/logos_delivery/waku/node/waku_node/peer_exchange.nim b/logos_delivery/waku/node/waku_node/peer_exchange.nim
+index 1a940a9d..311f3e44 100644
+--- a/logos_delivery/waku/node/waku_node/peer_exchange.nim
++++ b/logos_delivery/waku/node/waku_node/peer_exchange.nim
+@@ -102,6 +102,9 @@ proc startPeerExchangeLoop*(node: WakuNode) =
+   if node.wakuPeerExchangeClient.isNil():
+     debug "startPeerExchangeLoop: Peer Exchange is not mounted"
+     return
++  if not node.wakuPeerExchangeClient.pxLoopHandle.isNil() and
++      not node.wakuPeerExchangeClient.pxLoopHandle.finished():
++    return
+   debug "Starting peer exchange loop"
+   node.wakuPeerExchangeClient.pxLoopHandle = node.peerExchangeLoop()
+ 
+diff --git a/logos_delivery/waku/waku.nim b/logos_delivery/waku/waku.nim
+index e5732cca..2e88c279 100644
+--- a/logos_delivery/waku/waku.nim
++++ b/logos_delivery/waku/waku.nim
+@@ -109,6 +109,7 @@ type Waku* = ref object ## Implements `KernelApi` (ops in `waku/api/*`).
+   metricsServer*: MetricsHttpServerRef
+   metricsLogHandle: Future[void]
+   transportPaused: bool
++  loopsPaused: bool
+   appCallbacks*: AppCallbacks
+ 
+   brokerCtx*: BrokerContext
+@@ -128,6 +129,10 @@ func isEdgePaused*(waku: Waku): bool =
+   ## True while transport is paused or tearing down for pause.
+   not waku.isNil() and waku.transportPaused
+ 
++func isKeepReceivingPaused*(waku: Waku): bool =
++  ## True while periodic background loops are paused with filter receiving active.
++  not waku.isNil() and waku.loopsPaused
++
+ proc beginPause*(waku: Waku) =
+   ## Rejects new sends, kernel network ops, and outbound dials synchronously.
+   if waku.isNil():
+@@ -527,19 +532,12 @@ proc clearStopProviders(waku: Waku) =
+   RequestHealthReport.clearProvider(waku.brokerCtx)
+   waku.clearNodeState()
+ 
+-proc stopWakuLoops(waku: Waku) {.async: (raises: []).} =
+-  ## Stops Waku-level metrics, DNS retry, ENR reconcile, PX, Mix RLN, and health loops.
++proc stopPeriodicWakuLoops(waku: Waku) {.async: (raises: []).} =
++  ## Stops Waku metrics log, DNS retry, ENR reconcile, PX cache, and Mix RLN loops.
+   if not waku.metricsLogHandle.isNil():
+     await waku.metricsLogHandle.cancelAndWait()
+     waku.metricsLogHandle = nil
+ 
+-  if not waku.metricsServer.isNil():
+-    try:
+-      await noCancel waku.metricsServer.close()
+-    except CatchableError as e:
+-      error "Failed to close metrics server", error = e.msg
+-    waku.metricsServer = nil
+-
+   if not waku.dnsRetryLoopHandle.isNil():
+     await waku.dnsRetryLoopHandle.cancelAndWait()
+     waku.dnsRetryLoopHandle = nil
+@@ -554,8 +552,7 @@ proc stopWakuLoops(waku: Waku) {.async: (raises: []).} =
+   if not waku.node.isNil():
+     await waku.node.stopMixRln()
+ 
+-  if not waku.healthMonitor.isNil():
+-    await waku.healthMonitor.stopHealthMonitor()
++  waku.wakuDiscv5 = nil
+ 
+ proc closeDiscoveryBackends(waku: Waku) =
+   ## Clears discovery BrokerImplement providers and event listeners.
+@@ -574,6 +571,20 @@ proc closeDiscoveryBackends(waku: Waku) =
+       error "Unhandled discovery backend on close", ctx = $discovery.brokerCtx
+   waku.node.discoveries.setLen(0)
+ 
++proc stopWakuLoops(waku: Waku) {.async: (raises: []).} =
++  ## Stops Waku-level loops, health monitor, and Prometheus metrics HTTP server.
++  await waku.stopPeriodicWakuLoops()
++
++  if not waku.metricsServer.isNil():
++    try:
++      await noCancel waku.metricsServer.close()
++    except CatchableError as e:
++      error "Failed to close metrics server", error = e.msg
++    waku.metricsServer = nil
++
++  if not waku.healthMonitor.isNil():
++    await waku.healthMonitor.stopHealthMonitor()
++
+ proc stopTransport(waku: Waku) {.async: (raises: []).} =
+   ## Stops transport sockets, discovery, metrics, and health monitor loops.
+   ## Keeps subscriptions, persistency, and node-state providers for restart.
+@@ -611,6 +622,7 @@ proc flushPersistency(
+ proc pauseTransport*(waku: Waku): Future[Result[void, string]] {.async: (raises: []).} =
+   ## Stops transport sockets and loops, marks health paused, and flushes SQLite.
+   waku.beginPause()
++  waku.loopsPaused = false
+   await waku.stopTransport()
+   if not waku.healthMonitor.isNil():
+     waku.healthMonitor.setPaused(true)
+@@ -620,6 +632,63 @@ proc pauseTransport*(waku: Waku): Future[Result[void, string]] {.async: (raises:
+       error "Failed to refresh health state on pause", error = e.msg
+   return await waku.flushPersistency()
+ 
++proc pauseForKeepReceiving*(
++    waku: Waku
++): Future[Result[void, string]] {.async: (raises: []).} =
++  ## Stops periodic background loops while keeping Switch and filter receiving up.
++  await waku.stopPeriodicWakuLoops()
++  if not waku.metricsServer.isNil():
++    try:
++      await noCancel waku.metricsServer.close()
++    except CatchableError as e:
++      error "Failed to close metrics server", error = e.msg
++    waku.metricsServer = nil
++  if not waku.healthMonitor.isNil():
++    await noCancel waku.healthMonitor.pausePeriodicLoops()
++  if not waku.node.isNil():
++    await noCancel waku.node.pauseBackgroundLoops()
++  waku.loopsPaused = true
++  if not waku.healthMonitor.isNil():
++    try:
++      await noCancel waku.healthMonitor.refreshHealth()
++    except CatchableError as e:
++      error "Failed to refresh health state on pause", error = e.msg
++  return await waku.flushPersistency()
++
++proc ensureMetricsRunning(
++    waku: Waku
++): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
++  if waku.conf.nodeConf.metrics.isNone():
++    return ok()
++  let configuredMetrics = waku.conf.nodeConf.metrics.get()
++  var metricsConf = configuredMetrics
++  # Reuse the first bound port when free; fall back to Port(0) for auto-port configs.
++  if waku.node.ports.metrics != 0:
++    metricsConf.httpPort = Port(waku.node.ports.metrics)
++  try:
++    if waku.metricsServer.isNil():
++      var started = await waku_metrics.startMetricsServer(
++        metricsConf.httpAddress, metricsConf.httpPort
++      )
++      if started.isErr() and configuredMetrics.httpPort == Port(0) and
++          waku.node.ports.metrics != 0:
++        started =
++          await waku_metrics.startMetricsServer(configuredMetrics.httpAddress, Port(0))
++      let (server, port) = started.valueOr:
++        return err("Starting monitoring and external interfaces failed: " & error)
++      waku.metricsServer = server
++      waku.node.ports.metrics = port.uint16
++    if waku.metricsLogHandle.isNil():
++      waku.metricsLogHandle = waku_metrics.startMetricsLogLoop()
++  except CancelledError as exc:
++    raise exc
++  except CatchableError:
++    return err(
++      "Caught exception starting monitoring and external interfaces failed: " &
++        getCurrentExceptionMsg()
++    )
++  return ok()
++
+ proc startTransport(
+     waku: Waku, blockingBootstrap = true
+ ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+@@ -722,33 +791,7 @@ proc startTransport(
+   waku.healthMonitor.startHealthMonitor().isOkOr:
+     return err("failed to start health monitor: " & $error)
+ 
+-  if waku.conf.nodeConf.metrics.isSome():
+-    let configuredMetrics = waku.conf.nodeConf.metrics.get()
+-    var metricsConf = configuredMetrics
+-    # Reuse the first bound port when free; fall back to Port(0) for auto-port configs.
+-    if waku.node.ports.metrics != 0:
+-      metricsConf.httpPort = Port(waku.node.ports.metrics)
+-    try:
+-      var started = await waku_metrics.startMetricsServer(
+-        metricsConf.httpAddress, metricsConf.httpPort
+-      )
+-      if started.isErr() and configuredMetrics.httpPort == Port(0) and
+-          waku.node.ports.metrics != 0:
+-        started =
+-          await waku_metrics.startMetricsServer(configuredMetrics.httpAddress, Port(0))
+-      let (server, port) = started.valueOr:
+-        return err("Starting monitoring and external interfaces failed: " & error)
+-      waku.metricsServer = server
+-      waku.node.ports.metrics = port.uint16
+-      if waku.metricsLogHandle.isNil():
+-        waku.metricsLogHandle = waku_metrics.startMetricsLogLoop()
+-    except CancelledError as exc:
+-      raise exc
+-    except CatchableError:
+-      return err(
+-        "Caught exception starting monitoring and external interfaces failed: " &
+-          getCurrentExceptionMsg()
+-      )
++  ?(await waku.ensureMetricsRunning())
+   waku.healthMonitor.setOverallHealth(HealthStatus.READY)
+ 
+   transportStarted = true
+@@ -765,9 +808,159 @@ proc resumeTransport*(
+         debug "Rollback pause after failed resumeTransport failed", error = error
+   ?(await waku.startTransport(blockingBootstrap = false))
+   waku.transportPaused = false
++  waku.loopsPaused = false
+   resumed = true
+   return ok()
+ 
++proc resumeFromKeepReceiving*(
++    waku: Waku
++): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
++  ## Restarts periodic loops and discovery without dropping filter connections.
++  var resumed = false
++  defer:
++    if not resumed:
++      (await noCancel waku.pauseForKeepReceiving()).isOkOr:
++        debug "Rollback pause after failed resumeFromKeepReceiving failed",
++          error = error
++
++  let staticNodes = waku.conf.staticNodes().valueOr:
++    return err("could not read static nodes on resume: " & error)
++  let discv5Conf = waku.conf.discv5Conf().valueOr:
++    return err("could not read discv5 config on resume: " & error)
++  let dnsDiscoveryConf = waku.conf.dnsDiscoveryConf().valueOr:
++    return err("could not derive the DNS discovery config: " & error)
++  if dnsDiscoveryConf.isSome() and waku.dynamicBootstrapNodes.len == 0:
++    waku.dnsRetryLoopHandle = waku.startDnsDiscoveryRetryLoop()
++
++  if not waku.node.wakuMixRln.isNil():
++    ?(await waku.node.startMixRln(blockingCheck = false))
++
++  ?(await waku.node.resumeBackgroundLoops())
++
++  if waku.conf.protocolsConf.store.configuredStoreNodesOnly:
++    waku.node.storeNodesConnectFut =
++      waku.node.connectToNodes(waku.conf.configuredStoreNodes(), "store")
++
++  waku.node.bootstrapConnectFut = connectBootstrapNodesBackground(
++    waku.node, waku.conf, staticNodes, waku.dynamicBootstrapNodes
++  )
++
++  if discv5Conf.isNone():
++    waku.node.startPeerExchangeLoop()
++
++  if staticNodes.len > 0:
++    waku.node.peerManager.startStaticPeersRedial(staticNodes)
++
++  if waku.conf.protocolsConf.relay:
++    waku.node.peerManager.start()
++
++  if not waku.discv5Discovery.isNil():
++    (await waku.discv5Discovery.startDiscoveryCancellable()).isOkOr:
++      return err("failed to start waku discovery v5: " & error)
++    waku.wakuDiscv5 = waku.discv5Discovery.inner
++    if not waku.node.wakuPeerExchange.isNil():
++      waku.node.wakuPeerExchange.startCacheRefresh(
++        waku.wakuDiscv5.randomWalk(), waku.wakuDiscv5.discv5Ping()
++      )
++    let discoveryInfo = (await waku.discv5Discovery.backendInfo()).valueOr:
++      return err("failed to read discv5 backend info: " & error)
++    if discoveryInfo.boundPorts.len > 0:
++      waku.node.ports.discv5Udp = discoveryInfo.boundPorts[0]
++
++  if not waku.externalDiscovery.isNil():
++    (await waku.externalDiscovery.startDiscoveryCancellable()).isOkOr:
++      return err("failed to start external service discovery: " & error)
++
++  try:
++    (await updateWaku(waku)).isOkOr:
++      return err("Error in resume: " & $error)
++  except CancelledError as exc:
++    raise exc
++  except CatchableError:
++    return err("Caught exception in resume: " & getCurrentExceptionMsg())
++
++  waku.logEnrReachability()
++
++  if not waku.wakuDiscv5.isNil():
++    waku.enrReconcileLoopHandle = waku.enrReconcileLoop()
++
++  await waku.node.startRecordAdvertising()
++
++  waku.healthMonitor.setPaused(false)
++  waku.healthMonitor.resumePeriodicLoops().isOkOr:
++    return err("failed to resume health monitor: " & error)
++
++  ?(await waku.ensureMetricsRunning())
++
++  waku.healthMonitor.setOverallHealth(HealthStatus.READY)
++  waku.transportPaused = false
++  waku.loopsPaused = false
++  resumed = true
++  return ok()
++
++proc resumeToKeepReceiving*(
++    waku: Waku
++): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
++  ## Wakes a silent-paused edge node directly into keep-receiving pause mode.
++  var transitioned = false
++  defer:
++    if not transitioned:
++      waku.node.switch.uncapConnections()
++      waku.node.switch.disableQuicDials(false)
++      waku.beginPause()
++      waku.loopsPaused = false
++      await noCancel waku.stopTransport()
++
++  waku.node.switch.disableQuicDials(true)
++  (
++    await startNode(
++      waku.node,
++      waku.conf,
++      waku.dynamicBootstrapNodes,
++      blockingBootstrap = true,
++      periodicLoops = false,
++    )
++  ).isOkOr:
++    return err("error while calling startNode: " & $error)
++
++  let bound = getPorts(waku.node.switch.peerInfo.listenAddrs).valueOr:
++    return err("failed to read bound ports from switch: " & $error)
++  waku.node.ports.tcp = bound.tcpPort.get(Port(0)).uint16
++  waku.node.ports.webSocket = bound.websocketPort.get(Port(0)).uint16
++  waku.node.ports.quic = bound.quicPort.get(Port(0)).uint16
++
++  waku.node.onCommittedAddresses = proc() {.gcsafe, raises: [].} =
++    refreshEnrAddrs(waku.node, waku.key, waku.wakuDiscv5).isOkOr:
++      error "Failed to refresh ENR multiaddrs", error = $error
++      return
++    waku.logEnrReachability()
++
++  try:
++    (await updateWaku(waku)).isOkOr:
++      return err("Error in keepReceiving start: " & $error)
++  except CancelledError as exc:
++    raise exc
++  except CatchableError:
++    return err("Caught exception in keepReceiving start: " & getCurrentExceptionMsg())
++
++  await waku.node.subscriptionManager.enterKeepReceivingEdgeFilter()
++
++  waku.healthMonitor.setPaused(false)
++  waku.healthMonitor.startHealthMonitor(periodicLoops = false).isOkOr:
++    return err("failed to start health monitor: " & $error)
++  waku.healthMonitor.setOverallHealth(HealthStatus.READY)
++
++  waku.transportPaused = false
++  waku.loopsPaused = true
++  try:
++    await noCancel waku.healthMonitor.refreshHealth()
++  except CatchableError as e:
++    error "Failed to refresh health state on keepReceiving wake", error = e.msg
++
++  let flushRes = await noCancel waku.flushPersistency()
++  transitioned = true
++  return flushRes
++
+ proc stop*(
+     waku: Waku
+ ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+@@ -798,6 +991,7 @@ proc stop*(
+       await waku.node.stopMixRln()
+       await waku.node.stop()
+     waku.transportPaused = false
++    waku.loopsPaused = false
+ 
+     await waku.stopWakuLoops()
+ 
+@@ -817,6 +1011,7 @@ proc releaseResources(waku: Waku) {.async: (raises: []).} =
+   await waku.stopWakuLoops()
+   waku.wakuDiscv5 = nil
+   waku.transportPaused = false
++  waku.loopsPaused = false
+   if not waku.node.isNil() and not waku.node.wakuArchive.isNil():
+     await waku.node.wakuArchive.stopWait()
+   waku.clearStopProviders()
+diff --git a/logos_delivery/waku/waku_rendezvous/client.nim b/logos_delivery/waku/waku_rendezvous/client.nim
+index 8f5fe73d..d5be2fcf 100644
+--- a/logos_delivery/waku/waku_rendezvous/client.nim
++++ b/logos_delivery/waku/waku_rendezvous/client.nim
+@@ -312,13 +312,15 @@ proc new*(
+ 
+   return ok(client)
+ 
++proc isRunning*(self: WakuRendezVousClient): bool =
++  not self.periodicRequestFut.isNil() and not self.periodicRequestFut.finished()
++
+ proc start*(self: WakuRendezVousClient) {.async: (raises: []).} =
++  if self.isRunning():
++    return
+   self.periodicRequestFut = self.periodicRequests()
+   info "Waku rendezvous client started"
+ 
+-proc isRunning*(self: WakuRendezVousClient): bool =
+-  not self.periodicRequestFut.isNil() and not self.periodicRequestFut.finished()
+-
+ proc stopWait*(self: WakuRendezVousClient) {.async: (raises: []).} =
+   if not self.periodicRequestFut.isNil():
+     await self.periodicRequestFut.cancelAndWait()
+diff --git a/tests/api/test_api_receive.nim b/tests/api/test_api_receive.nim
+index 997d04f9..0084b4d2 100644
+--- a/tests/api/test_api_receive.nim
++++ b/tests/api/test_api_receive.nim
+@@ -32,7 +32,10 @@ from logos_delivery/waku/waku_store/common import
+   WakuStoreCodec, StoreQueryRequest, StoreQueryResponse, StoreQueryResult
+ from ../waku_store/store_utils import newTestWakuStore
+ from logos_delivery/waku/waku_store/protocol_metrics import logos_delivery_store_queries
+-from logos_delivery/waku/waku_filter_v2/subscriptions import removePeer
++from logos_delivery/waku/waku_filter_v2/subscriptions import
++  removePeer, findSubscribedPeers
++from logos_delivery/waku/waku_filter_v2/common import WakuFilterSubscribeCodec
++from logos_delivery/waku/api/publish import mixReady
+ 
+ import
+   logos_delivery,
+@@ -1659,6 +1662,180 @@ suite "Messaging API, Receive Service (backfill)":
+     let pausedStore = await storeNode.pause(disconnectAfter = ZeroDuration)
+     check "only an edge node can be paused" in pausedStore.errorOr("")
+ 
++  asyncTest "pause with keepReceiving delivers live messages transitions modes and backfills on resume":
++    privateAccess(BackfillState)
++    let topic = ContentTopic("/waku/2/recv-keep-receiving/proto")
++    let root = createTempDir("recv-api-keep-receiving-", "")
++    defer:
++      removeDir(root)
++    let net = await setupNetwork(
++      topic,
++      root,
++      messaging =
++        MessagingConf(backfill: true, anonymityLevel: AnonymityLevel.Preferred),
++      mode = LogosDeliveryMode.Edge,
++      remoteFilter = true,
++    )
++    defer:
++      await net.teardown()
++    let subscriber = net.subscriber
++    let client = subscriber.messagingClient
++    let node = subscriber.waku.node
++    let events = net.events
++    node.subscriptionManager.edgeFilterSubLoopDebounce = chronos.milliseconds(50)
++    node.subscriptionManager.edgeFilterPausedPingInterval = chronos.milliseconds(350)
++
++    await node.connectToNodes(@[net.storeNodePeerInfo])
++    await net.waitForFilterSubscriptionHealth(healthy = true)
++    let initialCaughtUp = await net.caughtUp()
++    check initialCaughtUp
++
++    let keepPause =
++      await subscriber.pause(disconnectAfter = ZeroDuration, keepReceiving = true)
++    check:
++      keepPause.isOk()
++      subscriber.lifecycleState == LifecycleState.Paused
++      not subscriber.waku.isEdgePaused()
++      subscriber.waku.isKeepReceivingPaused()
++      not node.wakuMix.isNil() and not node.wakuMix.started
++      not subscriber.waku.mixReady()
++      node.switch.isConnected(net.storeNodePeerInfo.peerId)
++      net.filterSubscriptionHealthy()
++
++    # Outgoing messaging sends are refused while paused with keepReceiving.
++    let refusedSend = await client.send(
++      MessageEnvelope.init(topic, "refused".toBytes(), ephemeral = true)
++    )
++    check refusedSend.isErr() and refusedSend.error.kind == SendErrorKind.NotConnected
++
++    # Live message published while paused with keepReceiving arrives live.
++    let liveWireMsg = WakuMessage(
++      payload: "live-while-paused".toBytes(),
++      contentTopic: topic,
++      version: 0,
++      timestamp: now(),
++    )
++    let livePub = await net.publisher.publish(Opt.some(TestShard), liveWireMsg)
++    check livePub.isOk()
++    let gotRawLive = await events.waitForEvents(TestTimeout)
++    check:
++      gotRawLive
++      events.receivedMessages.mapIt(it.payload) == @[liveWireMsg.payload]
++      events.receivedSources == @[MessageSource.Live]
++
++    # Live subscribe and unsubscribe apply while paused with keepReceiving.
++    let dynTopic = ContentTopic("/waku/2/recv-keep-dyn/proto")
++    let dynSub = await client.subscribe(dynTopic)
++    check dynSub.isOk()
++    let edgePeerId = node.peerInfo.peerId
++    checkUntilTimeout:
++      edgePeerId in
++        net.storeNode.wakuFilter.subscriptions.findSubscribedPeers(TestShard, dynTopic)
++    events.targetCount = 2
++    events.receivedEvent.clear()
++    let dynMsg = WakuMessage(
++      payload: "dyn-live".toBytes(),
++      contentTopic: dynTopic,
++      version: 0,
++      timestamp: now(),
++    )
++    let dynPub = await net.publisher.publish(Opt.some(TestShard), dynMsg)
++    check dynPub.isOk()
++    let gotDynMsg = await events.waitForEvents(TestTimeout)
++    check gotDynMsg
++    let dynUnsub = client.unsubscribe(dynTopic)
++    check dynUnsub.isOk()
++    checkUntilTimeout:
++      edgePeerId notin
++        net.storeNode.wakuFilter.subscriptions.findSubscribedPeers(TestShard, dynTopic)
++
++    # Filter outage during keepReceiving records a gap without backfilling yet.
++    await net.storeNode.peerManager.disconnectNode(edgePeerId)
++    await net.waitForFilterSubscriptionHealth(healthy = false)
++    let keepOutageGapMsg = await net.archiveAt(topic, now(), "gap-during-keep-outage")
++    let noKeepBackfillYet = await events.nothingMore(2, chronos.milliseconds(200))
++    check noKeepBackfillYet
++    node.peerManager.addPeer(net.storeNodePeerInfo)
++    await net.waitForFilterSubscriptionHealth(healthy = true)
++    check client.recvService.backfill.task.isNil()
++
++    # Upgrading keepReceiving pause to silent pause disconnects sockets at once.
++    let silentPause =
++      await subscriber.pause(disconnectAfter = ZeroDuration, keepReceiving = false)
++    check:
++      silentPause.isOk()
++      subscriber.waku.isEdgePaused()
++      not subscriber.waku.isKeepReceivingPaused()
++      not node.switch.isConnected(net.storeNodePeerInfo.peerId)
++
++    # Silent-pause subscribe followed by live unsubscribe after wake stays ordered.
++    let transientTopic = ContentTopic("/waku/2/recv-keep-transient/proto")
++    let transientSub = await client.subscribe(transientTopic)
++    check transientSub.isOk()
++
++    let gapMsg = await net.archiveAt(topic, now(), "gap-during-silent-pause")
++    let noSilentLeak = await events.nothingMore(2, chronos.milliseconds(200))
++    check noSilentLeak
++
++    # Switching silent pause to keepReceiving wakes filter delivery before returning.
++    node.peerManager.addServicePeer(net.storeNodePeerInfo, WakuFilterSubscribeCodec)
++    events.targetCount = 3
++    events.receivedEvent.clear()
++    let wakeKeepPause =
++      await subscriber.pause(disconnectAfter = ZeroDuration, keepReceiving = true)
++    check net.filterSubscriptionHealthy()
++    let transientUnsub = client.unsubscribe(transientTopic)
++    check:
++      wakeKeepPause.isOk()
++      transientUnsub.isOk()
++      not subscriber.waku.isEdgePaused()
++      subscriber.waku.isKeepReceivingPaused()
++      not node.wakuMix.started
++      not subscriber.waku.mixReady()
++      client.recvService.backfill.task.isNil()
++    checkUntilTimeout:
++      edgePeerId notin
++        net.storeNode.wakuFilter.subscriptions.findSubscribedPeers(
++          TestShard, transientTopic
++        )
++
++    let liveAfterWake = WakuMessage(
++      payload: "live-after-wake".toBytes(),
++      contentTopic: topic,
++      version: 0,
++      timestamp: now(),
++    )
++    let pubRes = await net.publisher.publish(Opt.some(TestShard), liveAfterWake)
++    check pubRes.isOk()
++    let gotLiveAfterWake = await events.waitForEvents(TestTimeout)
++    check:
++      gotLiveAfterWake
++      events.receivedMessages.mapIt(it.payload) ==
++        @[liveWireMsg.payload, dynMsg.payload, liveAfterWake.payload]
++      events.receivedSources ==
++        @[MessageSource.Live, MessageSource.Live, MessageSource.Live]
++
++    # Resume backfills both outage gaps without keeping transientTopic.
++    events.targetCount = 5
++    events.receivedEvent.clear()
++    let resumeRes = await subscriber.resume()
++    let gotBackfill = await events.waitForEvents(TestTimeout)
++    let finalCaughtUp = await net.caughtUp()
++    check:
++      resumeRes.isOk()
++      subscriber.lifecycleState == LifecycleState.Running
++      not subscriber.waku.isKeepReceivingPaused()
++      gotBackfill
++      finalCaughtUp
++      events.receivedMessages.anyIt(it.payload == keepOutageGapMsg.payload)
++      events.receivedMessages.anyIt(it.payload == gapMsg.payload)
++      (TestShard, transientTopic) notin client.recvService.backfill.records
++      events.receivedSources ==
++        @[
++          MessageSource.Live, MessageSource.Live, MessageSource.Live,
++          MessageSource.History, MessageSource.History,
++        ]
++
+   asyncTest "Edge: a topic on a shard with no filter service is a gap, filled when the shard gets one":
+     ## With two shards, `/recv-a/1` maps to shard 0 and `/recv-b/1` to shard 1.
+     ## No service peer advertises shard 1, so its filter subscription stays
+diff --git a/tests/api/test_api_subscription.nim b/tests/api/test_api_subscription.nim
+index 25d2a72c..1d6ab015 100644
+--- a/tests/api/test_api_subscription.nim
++++ b/tests/api/test_api_subscription.nim
+@@ -1,9 +1,20 @@
+ {.used.}
+ 
+-import results, std/[sequtils, net, sets, tables]
++import std/[importutils, sequtils, net, sets, tables], results
+ import chronos, metrics, testutils/unittests, stew/byteutils
+ import
+-  libp2p/[peerid, peerinfo, peerstore, multiaddress, crypto/crypto, stream/connection]
++  libp2p/[
++    connmanager,
++    peerid,
++    peerinfo,
++    peerstore,
++    multiaddress,
++    crypto/crypto,
++    muxers/muxer,
++    stream/connection,
++    stream/lpstream,
++    transports/quictransport,
++  ]
+ import brokers/broker_context
+ import ../testlib/[wakucore, wakunode, wakunodeconf, testasync, short_intervals]
+ import logos_delivery/messaging/messaging_client
+@@ -16,11 +27,14 @@ import
+     waku_core,
+     waku_relay/protocol,
+     node/waku_node/filter,
++    node/delivery_dialer,
+     node/peer_manager,
+     node/subscription_manager {.all.},
+     node/edge_filter_sub_state,
+     node/node_telemetry,
+     node/health_monitor/connection_status,
++    node/health_monitor/node_health_monitor,
++    node/health_monitor/online_monitor,
+     waku_filter_v2/common,
+     waku_filter_v2/protocol,
+     waku_filter_v2/rpc,
+@@ -1649,3 +1663,305 @@ suite "Messaging API, SubscriptionManager":
+     check:
+       not okSub
+       filterNode.peerInfo.peerId in sm.edgeFilterSubStates[shard].failedPeers
++
++  asyncTest "edge paused with keepReceiving pings on boot time clock migrates to TCP and caps connections":
++    privateAccess(NodeHealthMonitor)
++    privateAccess(OnlineMonitor)
++    let shard = PubsubTopic("/waku/2/rs/3/0")
++    var filterNodes: seq[WakuNode]
++    for _ in 0 ..< 4:
++      filterNodes.add(await newFilterServiceNode(shard))
++    var plainNodes: seq[WakuNode]
++    for _ in 0 ..< 3:
++      var plain: WakuNode
++      lockNewGlobalBrokerContext:
++        plain = newTestWakuNode(generateSecp256k1Key())
++        await plain.start()
++      plainNodes.add(plain)
++    defer:
++      for plain in plainNodes:
++        await plain.stop()
++      for svc in filterNodes:
++        await svc.stop()
++
++    let silentNode = filterNodes[0]
++    let healthyA = filterNodes[1]
++    let rejectFilterNode = filterNodes[2]
++    let healthyB = filterNodes[3]
++    let extraInitialNode = plainNodes[0]
++    let underCapNode = plainNodes[1]
++    let overCapNode = plainNodes[2]
++
++    let subscriber =
++      await setupSubscriberNode(defaultTestNodeConf(modes.LogosDeliveryMode.Edge))
++    defer:
++      let stopRes = await subscriber.stop()
++      check stopRes.isOk()
++    let client = subscriber.messagingClient
++    let sm = subscriber.waku.node.subscriptionManager
++    let hm = subscriber.waku.healthMonitor
++    let switch = subscriber.waku.node.switch
++    sm.edgeFilterLoopInterval = chronos.milliseconds(120)
++    sm.edgeFilterSubLoopDebounce = chronos.seconds(2)
++
++    await subscriber.waku.node.connectToNodes(
++      @[
++        silentNode.peerInfo.toRemotePeerInfo(),
++        healthyA.peerInfo.toRemotePeerInfo(),
++        extraInitialNode.peerInfo.toRemotePeerInfo(),
++      ]
++    )
++    let testTopic = ContentTopic("/waku/2/paused-ping-rotate/proto")
++    let subRes = await client.subscribe(testTopic)
++    check subRes.isOk()
++    let edgePeerId = subscriber.waku.node.peerInfo.peerId
++    checkUntilTimeout:
++      sm.edgeFilterPeerCount(shard) == HealthyThreshold
++    check switch.isConnected(extraInitialNode.peerInfo.peerId)
++
++    sm.edgeFilterPausedPingInterval = chronos.milliseconds(650)
++    let pauseRes =
++      await subscriber.pause(disconnectAfter = ZeroDuration, keepReceiving = true)
++    let onlineWhileKeepReceiving = await subscriber.isOnline()
++    var hasAnyQuicConn = false
++    for muxers in switch.connManager.getConnections().values:
++      for m in muxers:
++        if m.connection of QuicSession:
++          hasAnyQuicConn = true
++    check:
++      pauseRes.isOk()
++      sm.edgeFilterConnectionLoopFut.isNil()
++      not sm.edgeFilterPausedPingLoopFut.isNil()
++      not sm.edgeFilterSubLoopFut.isNil()
++      hm.keepAliveFut.isNil()
++      hm.eventLoopMonitorFut.isNil()
++      hm.onlineMonitor.networkConnLoopHandle.isNil()
++      onlineWhileKeepReceiving.valueOr(false)
++      not hasAnyQuicConn
++      not switch.isConnected(extraInitialNode.peerInfo.peerId)
++      sm.edgeFilterPeerCount(shard) == HealthyThreshold
++
++    # One non-filter dial fits under MaxPausedConnections on TCP; the next fails.
++    await subscriber.waku.node.connectToNodes(
++      @[underCapNode.peerInfo.toRemotePeerInfo()]
++    )
++    await subscriber.waku.node.connectToNodes(
++      @[overCapNode.peerInfo.toRemotePeerInfo()]
++    )
++    var underCapQuic = false
++    for m in switch.connManager.getConnections().getOrDefault(
++      underCapNode.peerInfo.peerId
++    ):
++      if m.connection of QuicSession:
++        underCapQuic = true
++    check:
++      switch.isConnected(underCapNode.peerInfo.peerId)
++      not underCapQuic
++      not switch.isConnected(overCapNode.peerInfo.peerId)
++    await subscriber.waku.node.peerManager.disconnectNode(underCapNode.peerInfo.peerId)
++    checkUntilTimeout:
++      not underCapNode.switch.isConnected(edgePeerId)
++
++    # Learn shard metadata for healthyB (disconnected) and rejectFilterNode (connected).
++    await subscriber.waku.node.connectToNodes(@[healthyB.peerInfo.toRemotePeerInfo()])
++    checkUntilTimeout:
++      switch.peerStore.hasShard(healthyB.peerInfo.peerId, TestClusterId, 0)
++    await subscriber.waku.node.peerManager.disconnectNode(healthyB.peerInfo.peerId)
++    checkUntilTimeout:
++      not healthyB.switch.isConnected(edgePeerId)
++
++    await subscriber.waku.node.connectToNodes(
++      @[rejectFilterNode.peerInfo.toRemotePeerInfo()]
++    )
++    checkUntilTimeout:
++      switch.peerStore.hasShard(rejectFilterNode.peerInfo.peerId, TestClusterId, 0)
++
++    let releaseSilent = newAsyncEvent()
++    defer:
++      releaseSilent.fire()
++    proc silentHandler(
++        conn: Connection, proto: string
++    ) {.async: (raises: [CancelledError]).} =
++      try:
++        discard await conn.readLp(int(DefaultMaxSubscribeSize))
++        await releaseSilent.wait()
++      except LPStreamError:
++        discard
++
++    proc rejectHandler(
++        conn: Connection, proto: string
++    ) {.async: (raises: [CancelledError]).} =
++      await noCancel conn.reset()
++
++    silentNode.wakuFilter.handler = silentHandler
++    rejectFilterNode.wakuFilter.handler = rejectHandler
++
++    # Periodic 120 ms pings stopped, so silentNode stays tracked until paused ping.
++    await sleepAsync(sm.edgeFilterLoopInterval * 2)
++    check:
++      sm.edgeFilterSubStates[shard].peers.anyIt(it.peerId == silentNode.peerInfo.peerId)
++      edgePeerId notin
++        healthyB.wakuFilter.subscriptions.findSubscribedPeers(shard, testTopic)
++
++    # Paused ping evicts silentNode, drops rejectFilterNode, and subscribes healthyB.
++    checkUntilTimeoutCustom(chronos.seconds(15), chronos.milliseconds(100)):
++      edgePeerId in
++        healthyB.wakuFilter.subscriptions.findSubscribedPeers(shard, testTopic)
++    check:
++      not switch.isConnected(silentNode.peerInfo.peerId)
++      not switch.isConnected(rejectFilterNode.peerInfo.peerId)
++      sm.edgeFilterSubStates[shard].peers.anyIt(it.peerId == healthyA.peerInfo.peerId)
++      sm.edgeFilterSubStates[shard].peers.anyIt(it.peerId == healthyB.peerInfo.peerId)
++      sm.edgeFilterConnectionLoopFut.isNil()
++      hm.keepAliveFut.isNil()
++
++    # Let the in-flight 650 ms boot-time sleep roll over to 180 s first.
++    sm.edgeFilterPausedPingInterval = chronos.seconds(180)
++    await sleepAsync(chronos.milliseconds(750))
++    sm.edgeFilterSubLoopDebounce = chronos.milliseconds(100)
++
++    # Between 180 s boot-time pings, even a peer drop triggers zero background redials.
++    await healthyB.peerManager.disconnectNode(edgePeerId)
++    checkUntilTimeout:
++      not switch.isConnected(healthyB.peerInfo.peerId)
++    var betweenPingConnects = 0
++    let quietListener = WakuPeerEvent
++      .listen(
++        subscriber.waku.node.brokerCtx,
++        proc(evt: WakuPeerEvent): Future[void] {.async: (raises: []), gcsafe.} =
++          if evt.kind == WakuPeerEventKind.EventConnected:
++            inc betweenPingConnects
++        ,
++      )
++      .expect("listen peer events")
++    await sleepAsync(chronos.milliseconds(1200))
++    await WakuPeerEvent.dropListener(subscriber.waku.node.brokerCtx, quietListener)
++    check betweenPingConnects == 0
++
++    let resumeRes = await subscriber.resume()
++    rejectFilterNode.wakuFilter.handler = healthyA.wakuFilter.handler
++    await subscriber.waku.node.connectToNodes(
++      @[
++        underCapNode.peerInfo.toRemotePeerInfo(),
++        overCapNode.peerInfo.toRemotePeerInfo(),
++        rejectFilterNode.peerInfo.toRemotePeerInfo(),
++      ]
++    )
++    check:
++      resumeRes.isOk()
++      switch.isConnected(underCapNode.peerInfo.peerId)
++      switch.isConnected(overCapNode.peerInfo.peerId)
++      switch.isConnected(rejectFilterNode.peerInfo.peerId)
++      not sm.edgeFilterConnectionLoopFut.isNil()
++      sm.edgeFilterPausedPingLoopFut.isNil()
++      not hm.keepAliveFut.isNil()
++      not hm.eventLoopMonitorFut.isNil()
++      not hm.onlineMonitor.networkConnLoopHandle.isNil()
++
++  asyncTest "paused ping loop resubscribes dropped subscriptions and stops promptly on silent pause":
++    let shard = PubsubTopic("/waku/2/rs/3/0")
++    let nodeA = await newFilterServiceNode(shard)
++    defer:
++      await nodeA.stop()
++
++    let subscriber =
++      await setupSubscriberNode(defaultTestNodeConf(modes.LogosDeliveryMode.Edge))
++    defer:
++      let stopRes = await subscriber.stop()
++      check stopRes.isOk()
++    let sm = subscriber.waku.node.subscriptionManager
++    sm.edgeFilterSubLoopDebounce = chronos.seconds(2)
++    sm.edgeFilterPausedPingInterval = chronos.milliseconds(300)
++
++    await subscriber.waku.node.connectToNodes(@[nodeA.peerInfo.toRemotePeerInfo()])
++    let testTopic = ContentTopic("/waku/2/paused-ping-resub/proto")
++    let subRes = await subscriber.messagingClient.subscribe(testTopic)
++    check subRes.isOk()
++    let edgePeerId = subscriber.waku.node.peerInfo.peerId
++    checkUntilTimeout:
++      edgePeerId in nodeA.wakuFilter.subscriptions.findSubscribedPeers(shard, testTopic)
++
++    let pauseKeepRes =
++      await subscriber.pause(disconnectAfter = ZeroDuration, keepReceiving = true)
++    check pauseKeepRes.isOk()
++
++    # Expired server subscription (404 NOT_FOUND) resubscribes on the next paused ping.
++    await nodeA.wakuFilter.subscriptions.removePeer(edgePeerId)
++    check edgePeerId notin
++      nodeA.wakuFilter.subscriptions.findSubscribedPeers(shard, testTopic)
++    checkUntilTimeout:
++      edgePeerId in nodeA.wakuFilter.subscriptions.findSubscribedPeers(shard, testTopic)
++
++    # Broken socket failing ping once is evicted and resubscribed on a fresh socket.
++    let realHandler = nodeA.wakuFilter.handler
++    var dropNextStream = true
++    proc dropOnceHandler(
++        conn: Connection, proto: string
++    ) {.async: (raises: [CancelledError]).} =
++      if dropNextStream:
++        dropNextStream = false
++        await noCancel conn.reset()
++        return
++      await realHandler(conn, proto)
++
++    nodeA.wakuFilter.handler = dropOnceHandler
++    await nodeA.wakuFilter.subscriptions.removePeer(edgePeerId)
++    checkUntilTimeout:
++      not dropNextStream
++      edgePeerId in nodeA.wakuFilter.subscriptions.findSubscribedPeers(shard, testTopic)
++
++    # When all filter peers fail while paused, isOnline stays false across resume.
++    proc rejectHandler(
++        conn: Connection, proto: string
++    ) {.async: (raises: [CancelledError]).} =
++      await noCancel conn.reset()
++
++    nodeA.wakuFilter.handler = rejectHandler
++    checkUntilTimeout:
++      not subscriber.waku.node.switch.isConnected(nodeA.peerInfo.peerId)
++    let onlineWhileOfflinePaused = await subscriber.isOnline()
++    let resumeOfflineRes = await subscriber.resume()
++    let onlineRightAfterResume = await subscriber.isOnline()
++    check:
++      not onlineWhileOfflinePaused.valueOr(true)
++      resumeOfflineRes.isOk()
++      not onlineRightAfterResume.valueOr(true)
++
++    # Re-enter keepReceiving with nodeB, stall ping, and check silent pause preempts it.
++    await nodeA.stop()
++    let nodeB = await newFilterServiceNode(shard)
++    defer:
++      await nodeB.stop()
++    await subscriber.waku.node.connectToNodes(@[nodeB.peerInfo.toRemotePeerInfo()])
++    checkUntilTimeout:
++      edgePeerId in nodeB.wakuFilter.subscriptions.findSubscribedPeers(shard, testTopic)
++    let rePauseRes =
++      await subscriber.pause(disconnectAfter = ZeroDuration, keepReceiving = true)
++    check rePauseRes.isOk()
++
++    let pingEntered = newAsyncEvent()
++    let releasePing = newAsyncEvent()
++    defer:
++      releasePing.fire()
++    proc stalledHandler(
++        conn: Connection, proto: string
++    ) {.async: (raises: [CancelledError]).} =
++      try:
++        discard await conn.readLp(int(DefaultMaxSubscribeSize))
++        pingEntered.fire()
++        await releasePing.wait()
++      except LPStreamError:
++        discard
++
++    nodeB.wakuFilter.handler = stalledHandler
++    let entered = await pingEntered.wait().withTimeout(TestTimeout)
++    check entered
++
++    let upgradeStart = Moment.now()
++    let silentPauseRes =
++      await subscriber.pause(disconnectAfter = ZeroDuration, keepReceiving = false)
++    let upgradeElapsed = Moment.now() - upgradeStart
++    check:
++      silentPauseRes.isOk()
++      upgradeElapsed < chronos.seconds(2)
++      sm.edgeFilterPausedPingLoopFut.isNil()
+diff --git a/tests/ffi/test_messaging_api.nim b/tests/ffi/test_messaging_api.nim
+index ed3edb03..cde6c59a 100644
+--- a/tests/ffi/test_messaging_api.nim
++++ b/tests/ffi/test_messaging_api.nim
+@@ -135,7 +135,7 @@ suite "FFI messaging API pause and resume":
+       let stopRes = await coreNode.stop()
+       check stopRes.isOk()
+ 
+-    let corePauseErr = (await coreNode.logosdelivery_pause(0'u32)).errorOr("")
++    let corePauseErr = (await coreNode.logosdelivery_pause(0'u32, false)).errorOr("")
+     check:
+       corePauseErr.startsWith("Pause failed: ")
+       "only an edge node can be paused" in corePauseErr
+@@ -151,7 +151,7 @@ suite "FFI messaging API pause and resume":
+       let stopRes = await edgeNode.stop()
+       check stopRes.isOk()
+ 
+-    let pauseRes = await edgeNode.logosdelivery_pause(0'u32)
++    let pauseRes = await edgeNode.logosdelivery_pause(0'u32, false)
+     check:
+       pauseRes.isOk()
+       edgeNode.lifecycleState() == LifecycleState.Paused
+@@ -165,6 +165,11 @@ suite "FFI messaging API pause and resume":
+       sendErr.startsWith("Send failed: ")
+       "NotConnected" in sendErr
+ 
++    let keepReceivingPauseRes = await edgeNode.logosdelivery_pause(0'u32, true)
++    check:
++      keepReceivingPauseRes.isOk()
++      edgeNode.lifecycleState() == LifecycleState.Paused
++
+     let resumeRes = await edgeNode.logosdelivery_resume()
+     check:
+       resumeRes.isOk()
+-- 
+2.43.0
+

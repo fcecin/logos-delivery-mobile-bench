@@ -85,6 +85,12 @@ fi
 EXTRA_DEF=""
 if [[ "${HAS_PAUSE}" == "1" ]]; then
   EXTRA_DEF="-DHAS_PAUSE_RESUME"
+  if grep -rq "bool keepReceiving" "${LIB_DIR}" 2>/dev/null; then
+    EXTRA_DEF="${EXTRA_DEF} -DHAS_KEEP_RECEIVING"
+  fi
+  if grep -rq "logosdelivery_ctx_heartbeat" "${LIB_DIR}" 2>/dev/null; then
+    EXTRA_DEF="${EXTRA_DEF} -DHAS_HEARTBEAT"
+  fi
 fi
 
 echo "==> Compiling JNI bridge + TinyCBOR (${ABI})..."

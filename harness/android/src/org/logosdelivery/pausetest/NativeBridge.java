@@ -11,7 +11,8 @@ public final class NativeBridge {
     public static native String createNode(String configJson);
     public static native String startNode();
     public static native String subscribe(String contentTopic);
-    public static native String pauseNode(long disconnectAfterMs);
+    public static native String pauseNode(long disconnectAfterMs, boolean keepReceiving);
+    public static native String heartbeatNode();
     public static native String resumeNode();
     public static native String sendMessage(String messageJson);
     public static native String stopNode();

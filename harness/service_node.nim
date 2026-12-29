@@ -15,8 +15,8 @@ import
   logos_delivery,
   logos_delivery/api/conf/[logos_delivery_conf, logos_delivery_conf_json],
   logos_delivery/waku/[
-    waku_core, waku_node, waku_filter_v2, waku_archive, node/peer_manager,
-    waku_archive/common,
+    waku_core, waku_node, waku_filter_v2, waku_filter_v2/subscriptions, waku_archive,
+    node/peer_manager,
   ]
 import logos_delivery/waku/api/events/peer_events
 
@@ -141,6 +141,15 @@ proc main() {.async.} =
           }
         echo $(%*{ "wall_ms": nowWallMs(), "service_event": "published", "payload": payloadStr, "msgHash": msgHash.to0xHex() })
         stdout.flushFile()
+        return await req.respond(Http200, $body, HttpTable.init([("Content-Type", "application/json")]))
+      elif path == "/evict_filter_subs":
+        var evicted = 0
+        if not ld.waku.node.wakuFilter.isNil():
+          let subs = ld.waku.node.wakuFilter.subscriptions
+          let pids = toSeq(subs.peersSubscribed.keys)
+          evicted = pids.len
+          await subs.removePeers(pids)
+        let body = %*{"wall_ms": nowWallMs(), "evicted": evicted}
         return await req.respond(Http200, $body, HttpTable.init([("Content-Type", "application/json")]))
       elif path == "/disconnect_all":
         await ld.waku.node.peerManager.disconnectAllPeers()

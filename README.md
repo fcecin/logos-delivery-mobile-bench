@@ -1,6 +1,6 @@
 # logos-delivery-mobile-bench
 
-External mobile OS validation harness, packet-level datasets, and architectural audit records for `logos-delivery` Edge backgrounding (`logosdelivery_ctx_pause` / `logosdelivery_ctx_resume`, Android Doze, Android Cached App Freezer, and iOS `UIApplication` background suspension).
+External mobile OS validation harness, packet-level datasets, and architectural audit records for `logos-delivery` Edge backgrounding (`logosdelivery_ctx_pause`, `logosdelivery_ctx_heartbeat`, and `logosdelivery_ctx_resume` across Android Doze, Android Cached App Freezer, and iOS `UIApplication` background suspension).
 
 This code lives outside `logos-delivery` because full OS-level validation requires platform toolchains and privileged runtime hooks that do not fit unit-test CI:
 - **Android**: a real-UID native APK (`org.logosdelivery.pausetest`, UID `10192`) running inside a local Linux KVM Android 34 (API 34) `arm64`/`x86_64` emulator, instrumented with Linux netfilter `iptables -m owner --uid-owner`, guest `/system/bin/tcpdump`, `dumpsys deviceidle force-idle` (Deep Doze), and `SIGSTOP` process freezing.
@@ -17,9 +17,16 @@ This code lives outside `logos-delivery` because full OS-level validation requir
 | Unpaused Deep Doze (`233c232a`, `s2`, 60 s `force-idle`) | n/a (`pause` not called) | `61` attempted (`48` DNS + `11` TCP + `2` QUIC; dropped by Doze firewall) | `6,204 B` | `60.0 s` on `wlan0` (kernel-dropped) | `0` | Auto-recovered in `68.17 s` without `resume()` |
 | Unpaused `SIGSTOP` freeze (`233c232a`, `s3`, 45 s) | n/a (`pause` not called) | `3` TCP | `120 B` | `45.0 s` | `1` on wake | Auto-recovered in `67.07 s` without `resume()` |
 | Pre-NAT-order fix (`rescue-android-final`, `s1a..s1c`) | `-5019` to `-5181 ms` (5.1 s `libplum` stall) | `0` | `0 B` | `45.0 s` | `1` during teardown | `history` + `history` (`66.93..68.11 s`) |
-| Final 2-PR stack (`4a756ea7`, `s1a`, `discv5=false`) | `-325 ms` (disconnected before reply) | `0` | `0 B` | `48.52 s` (`0` Waku, `0` DNS) | `0` | `history` + `history` (`67.00 s`) + live post-msg |
-| Final 2-PR stack (`4a756ea7`, `s1b`, `discv5=default`) | `-327 ms` (disconnected before reply) | `0` | `0 B` | `48.54 s` (`0` Waku, `0` DNS) | `0` | `history` + `history` (`66.99 s`) + live post-msg |
-| Final 2-PR stack (`4a756ea7`, `s1c`, `discv5=true`) | `-325 ms` (disconnected before reply) | `0` | `0 B` | `48.53 s` (`0` Waku, `0` DNS, `0` discv5) | `0` | `history` + `history` (`67.00 s`) + live post-msg |
+| Final 3-PR stack (`s1a`, `discv5=false`, silent pause) | `-323 ms` (disconnected before reply) | `0` | `0 B` | `48.5 s` (`0` Waku, `0` DNS) | `0` | `history` + `history` (`66.95 s`) + live post-msg |
+| Final 3-PR stack (`s1b`, `discv5=default`, silent pause) | `-326 ms` (disconnected before reply) | `0` | `0 B` | `48.5 s` (`0` Waku, `0` DNS) | `0` | `history` + `history` (`66.95 s`) + live post-msg |
+| Final 3-PR stack (`s1c`, `discv5=true`, silent pause) | `-325 ms` (disconnected before reply) | `0` | `0 B` | `48.5 s` (`0` Waku, `0` DNS, `0` discv5) | `0` | `history` + `history` (`66.96 s`) + live post-msg |
+
+## `keepReceiving = true` + `heartbeat()` Head-to-Head (`s4_keep_receiving_heartbeat`, Android 34 KVM, `discv5 = true`)
+
+| Stack | Live Filter Rx Latency | App UID Idle Packets (45 s) | App UID Idle Bytes (45 s) | Alive `heartbeat()` Latency | `404 NOT_FOUND` Resubscribe `heartbeat()` | `pause(0, true) -> pause(0, false)` Open Peers / Leaked Rx |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Upstream heartbeat draft (`d7a0c347`, UID `10193`) | `11.2 ms` (`live`) | `70` (`51` TCP + `19` UDP) | `5,601 B` | `1,075.8 ms` | `1,068.2 ms` | `1` open peer, `leaked = true` (no-op) |
+| Final 3-PR stack (`feat/edge-pause-keep-receiving`, UID `10194`) | `10.9 ms` (`live`) | `0` (`0` TCP, `0` UDP, `0` DNS) | `0 B` | `61.6 ms` | `64.6 ms` | `0` open peers, `leaked = false` |
 
 ---
 
@@ -42,5 +49,5 @@ This code lives outside `logos-delivery` because full OS-level validation requir
 - [`.github/workflows/ios-sim-pauseresume.yml`](.github/workflows/ios-sim-pauseresume.yml) — Self-contained GitHub Actions workflow testing either baseline (`233c232a`) or patched (`4a756ea7`) `logos-delivery` on `macos-15-intel` or `macos-15`.
 
 ### Patches & Raw Run Datasets (`patches/` & `runs/`)
-- [`patches/`](patches/) — Exact `git format-patch` commits for the 2-PR stack (`0001` = `ff32a766`, `0002` = `4a756ea7`) cleanly applicable onto `233c232abc53df08238b72a7836c24ea1dcd5b92`.
-- [`runs/README.md`](runs/README.md) — Schema reference and directory index for [`runs/01-pr4968-baseline-android/`](runs/01-pr4968-baseline-android/) through [`runs/05-final-4a756ea7-android/`](runs/05-final-4a756ea7-android/).
+- [`patches/`](patches/) - Exact `git format-patch` commits for the 3-PR stack (`0001` lower-layer restartability/cancellation/persistency, `0002` `LogosDelivery` silent pause/resume + Edge `nat="none"`, `0003` wire-quiet `keepReceiving` + zero-debounce `heartbeat()` failover) cleanly applicable onto `e133f205d0fdf8c49c75fbe18a944de9b9c60c22`.
+- [`runs/README.md`](runs/README.md) - Schema reference and directory index for [`runs/01-pr4968-baseline-android/`](runs/01-pr4968-baseline-android/) through [`runs/07-final-3pr-stack-android-kvm/`](runs/07-final-3pr-stack-android-kvm/) (plus iOS Simulator datasets).

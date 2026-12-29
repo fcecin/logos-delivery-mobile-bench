@@ -351,13 +351,94 @@ def run_s3_unpaused_sigstop(udid, svc_info, workdir, config_style="nested"):
     }
 
 
+def run_s4_keep_receiving_heartbeat(udid, svc_info, workdir, lo_pcap, ext_pcap, config_style="nested"):
+    print("\n=== [ios_s4_keep_receiving_heartbeat] pause(0, keepReceiving=true) live rx + 30s idle + heartbeat + silent upgrade ===")
+    log_path = os.path.join(workdir, "ios_s4_events.jsonl")
+    pid = launch_fresh_app(udid, log_path)
+    assert app_cmd({"op": "create", "arg": make_edge_config(svc_info, discv5=True, config_style=config_style)})["ret"] == 0
+    assert app_cmd({"op": "start"})["ret"] == 0
+    assert app_cmd({"op": "subscribe", "arg": TOPIC})["ret"] == 0
+    wait_for(lambda: http_json("/peers")["count"] == 1, timeout=30, desc="peer == 1")
+    time.sleep(2.0)
+
+    keep_res = app_cmd({"op": "pause", "ms": 0, "keep": True})
+    assert keep_res["ret"] == 0, f"pause(keep=True) failed: {keep_res}"
+    peers_keep = http_json("/peers")["count"]
+
+    live_msg = http_json("/publish", {"contentTopic": TOPIC, "payload": "ios-s4-live-keep"})
+    wait_for(
+        lambda: any(m["msgHash"] == live_msg["msgHash"] for m in extract_received(read_events(log_path))),
+        timeout=15, desc="live rx during keepReceiving"
+    )
+
+    time.sleep(2.0)
+    t_q0 = time.time()
+    time.sleep(30.0)
+    t_q1 = time.time()
+
+    hb_alive = app_cmd({"op": "heartbeat"})
+    has_hb = hb_alive.get("msg") != "not_compiled"
+    hb_recover_ret = None
+    if has_hb:
+        http_json("/evict_filter_subs", {})
+        hb_recover_ret = app_cmd({"op": "heartbeat"})["ret"]
+    peers_after_idle = http_json("/peers")["count"]
+    post_idle_msg = http_json("/publish", {"contentTopic": TOPIC, "payload": "ios-s4-post-idle"})
+    wait_for(
+        lambda: any(m["msgHash"] == post_idle_msg["msgHash"] for m in extract_received(read_events(log_path))),
+        timeout=15, desc="live rx after 30s idle window"
+    )
+
+    silent_res = app_cmd({"op": "pause", "ms": 0, "keep": False})
+    time.sleep(1.0)
+    peers_after_silent = http_json("/peers")["count"]
+    gap_msg = http_json("/publish", {"contentTopic": TOPIC, "payload": "ios-s4-silent-gap"})
+    time.sleep(2.0)
+    leaked = any(m["msgHash"] == gap_msg["msgHash"] for m in extract_received(read_events(log_path)))
+
+    wake_keep_res = app_cmd({"op": "pause", "ms": 0, "keep": True})
+    assert wake_keep_res["ret"] == 0, f"wake pause(keep=True) failed: {wake_keep_res}"
+    peers_after_wake_keep = http_json("/peers")["count"]
+    wake_live_msg = http_json("/publish", {"contentTopic": TOPIC, "payload": "ios-s4-wake-keep-live"})
+    wait_for(
+        lambda: any(m["msgHash"] == wake_live_msg["msgHash"] for m in extract_received(read_events(log_path))),
+        timeout=15, desc="live rx after silent->keepReceiving wake"
+    )
+
+    assert app_cmd({"op": "resume"})["ret"] == 0
+    wait_for(
+        lambda: any(m["msgHash"] == gap_msg["msgHash"] for m in extract_received(read_events(log_path))),
+        timeout=110, poll=1.0, desc="s4 backfill after silent upgrade"
+    )
+    app_cmd({"op": "stop"})
+    app_cmd({"op": "destroy"})
+    sh(["xcrun", "simctl", "terminate", udid, BUNDLE_ID], check=False)
+
+    pcap_idle = analyze_two_pcaps(lo_pcap, ext_pcap, t_q0, t_q1, (svc_info["tcpPort"], svc_info["quicPort"]))
+    return {
+        "scenario": "ios_s4_keep_receiving",
+        "pid": pid,
+        "has_heartbeat_api": has_hb,
+        "peers_during_keep": peers_keep,
+        "peers_after_idle": peers_after_idle,
+        "heartbeat_alive_ret": hb_alive["ret"] if has_hb else None,
+        "heartbeat_failover_ret": hb_recover_ret,
+        "silent_upgrade_ret": silent_res["ret"],
+        "peers_after_silent_upgrade": peers_after_silent,
+        "leaked_after_silent_upgrade": leaked,
+        "wake_to_keep_ret": wake_keep_res["ret"],
+        "peers_after_wake_to_keep": peers_after_wake_keep,
+        "pcap_idle_30s": pcap_idle,
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--udid", required=True)
     ap.add_argument("--app", required=True)
     ap.add_argument("--service-bin", required=True)
     ap.add_argument("--workdir", required=True)
-    ap.add_argument("--config-style", choices=["nested", "flat"], default="nested")
+    ap.add_argument("--config-style", choices=["nested", "flat"], default="flat")
     args = ap.parse_args()
 
     os.makedirs(args.workdir, exist_ok=True)
@@ -381,6 +462,8 @@ def main():
                                 "ios_s1b_default_discv5", discv5=None, config_style=args.config_style),
             run_s2_ios_begin_bg_task_race(args.udid, svc_info, args.workdir, config_style=args.config_style),
             run_s3_unpaused_sigstop(args.udid, svc_info, args.workdir, config_style=args.config_style),
+            run_s4_keep_receiving_heartbeat(args.udid, svc_info, args.workdir, lo_pcap, ext_pcap,
+                                            config_style=args.config_style),
         ]
         report = os.path.join(args.workdir, "ios_report.json")
         with open(report, "w") as f:

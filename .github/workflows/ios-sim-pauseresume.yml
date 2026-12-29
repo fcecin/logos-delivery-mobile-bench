@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: 'Target stack: fixed (apply patches 0001+0002 onto e2dd1464) or baseline (e2dd1464)'
+        description: 'Target stack: fixed (apply patches 0001..0003 onto fb188b6b) or baseline (fb188b6b)'
         default: 'fixed'
       runner:
         description: 'GitHub-hosted macOS runner label (macos-15-intel or macos-15)'
         default: 'macos-15-intel'
       config_style:
         description: 'JSON config style (nested or flat)'
-        default: 'nested'
+        default: 'flat'
       has_pause_resume:
         description: 'Compile with HAS_PAUSE_RESUME (1 or 0)'
         default: '1'
@@ -26,19 +26,19 @@ jobs:
         with:
           path: bench
 
-      - name: Checkout logos-delivery at baseline e2dd146400ed9a85ee8336a6840b80941887bef1
+      - name: Checkout logos-delivery at baseline fb188b6b74928bb91ce70a684c1a6f0afb9d841e
         run: |
           git init logos-delivery
           cd logos-delivery
           git remote add origin https://github.com/logos-messaging/logos-delivery.git
-          git fetch --depth 1 origin e2dd146400ed9a85ee8336a6840b80941887bef1
+          git fetch --depth 1 origin fb188b6b74928bb91ce70a684c1a6f0afb9d841e
           git checkout -f FETCH_HEAD
           if [ "${{ inputs.target || 'fixed' }}" = "fixed" ]; then
             git config user.name "CI Runner"
             git config user.email "ci@localhost"
             git am "$GITHUB_WORKSPACE/bench/patches/"*.patch
           fi
-          git log -3 --oneline
+          git log -5 --oneline
 
       - name: Restore nimbledeps cache
         id: cache-nimble
@@ -82,12 +82,12 @@ jobs:
           IOS_SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
           EXTRA_NIMFLAGS=""
           if [ "$SIM_ARCH" = "x86_64" ]; then
-            EXTRA_NIMFLAGS="-d:LeopardCmakeFlags=\"-DCMAKE_BUILD_TYPE=Release -DENABLE_OPENMP=off -DCOMPILER_SUPPORTS_MARCH_NATIVE=FALSE -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=${IOS_SDK_PATH} -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 -DCMAKE_CXX_FLAGS=-mssse3\""
+            EXTRA_NIMFLAGS="-d:LeopardCmakeFlags=\"-DCMAKE_BUILD_TYPE=Release -DENABLE_OPENMP=off -DCOMPILER_SUPPORTS_MARCH_NATIVE=FALSE -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=${IOS_SDK_PATH} -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_CXX_FLAGS=-mssse3\""
           fi
           eval make V=1 -j1 DISABLE_RLN=true \
             IOS_ARCH="$SIM_ARCH" \
             IOS_SIM_DIR="build/ios/iphonesimulator-$SIM_ARCH" \
-            IOS_SIM_CC="\"xcrun --sdk iphonesimulator clang -arch $SIM_ARCH -mios-simulator-version-min=18.0\"" \
+            IOS_SIM_CC="\"xcrun --sdk iphonesimulator clang -arch $SIM_ARCH -mios-simulator-version-min=17.0\"" \
             ${EXTRA_NIMFLAGS:+NIMFLAGS=\'$EXTRA_NIMFLAGS\'} \
             liblogosdelivery-ios-simulator tinycbor-ios-simulator
           SIM_DIR="build/ios/iphonesimulator-$SIM_ARCH"
@@ -114,9 +114,15 @@ jobs:
           EXTRA_DEF=""
           if [ "$HAS_PAUSE" = "1" ]; then
             EXTRA_DEF="-DHAS_PAUSE_RESUME"
+            if grep -rq "bool keepReceiving" "$SIM_DIR" 2>/dev/null; then
+              EXTRA_DEF="$EXTRA_DEF -DHAS_KEEP_RECEIVING"
+            fi
+            if grep -rq "logosdelivery_ctx_heartbeat" "$SIM_DIR" 2>/dev/null; then
+              EXTRA_DEF="$EXTRA_DEF -DHAS_HEARTBEAT"
+            fi
           fi
           xcrun --sdk iphonesimulator clang -fobjc-arc -arch "$SIM_ARCH" \
-            -mios-simulator-version-min=18.0 -O2 $EXTRA_DEF \
+            -mios-simulator-version-min=17.0 -O2 $EXTRA_DEF \
             -I"$SIM_DIR" -I"$SIM_DIR/tinycbor" \
             "$GITHUB_WORKSPACE/bench/harness/ios/PauseTestApp/main.m" \
             -L"$SIM_DIR" \
@@ -169,7 +175,7 @@ jobs:
           echo "Selected iOS Simulator UDID: $UDID"
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b
-          CFG_STYLE="${{ inputs.config_style || 'nested' }}"
+          CFG_STYLE="${{ inputs.config_style || 'flat' }}"
           python3 "$GITHUB_WORKSPACE/bench/harness/ios/run_ios_suite.py" \
             --udid "$UDID" \
             --app "$PWD/build/ios/PauseTest.app" \

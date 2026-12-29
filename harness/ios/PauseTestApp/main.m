@@ -200,16 +200,35 @@ static NSString *handle_cmd(NSDictionary *req) {
     }
     if ([op isEqualToString:@"pause"]) {
         uint32_t ms = (uint32_t)[req[@"ms"] unsignedIntValue];
-        char b[64]; snprintf(b, sizeof(b), "disconnectAfterMs=%u", ms);
+        bool keep = [req[@"keep"] boolValue];
+        char b[96]; snprintf(b, sizeof(b), "disconnectAfterMs=%u,keepReceiving=%d", ms, keep ? 1 : 0);
         log_record("call", "pause", 0, b, strlen(b));
 #ifdef HAS_PAUSE_RESUME
         WaitBox wb; wb_init(&wb, "pause");
+#ifdef HAS_KEEP_RECEIVING
+        int rc = logosdelivery_ctx_pause(ctx, ms, keep, on_reply_cb, &wb);
+#else
+        (void)keep;
         int rc = logosdelivery_ctx_pause(ctx, ms, on_reply_cb, &wb);
+#endif
         if (rc == RET_OK) wb_wait(&wb); else wb_finish(&wb, rc, "immediate_err", NULL);
         NSString *out = [NSString stringWithFormat:@"{\"ret\":%d,\"msg\":\"%s\"}", wb.ret, wb.text ?: ""];
         wb_free(&wb); return out;
 #else
         log_record("reply", "pause", 1, "not_compiled", 12);
+        return @"{\"ret\":1,\"msg\":\"not_compiled\"}";
+#endif
+    }
+    if ([op isEqualToString:@"heartbeat"]) {
+        log_record("call", "heartbeat", 0, "", 0);
+#ifdef HAS_HEARTBEAT
+        WaitBox wb; wb_init(&wb, "heartbeat");
+        int rc = logosdelivery_ctx_heartbeat(ctx, on_reply_cb, &wb);
+        if (rc == RET_OK) wb_wait(&wb); else wb_finish(&wb, rc, "immediate_err", NULL);
+        NSString *out = [NSString stringWithFormat:@"{\"ret\":%d,\"msg\":\"%s\"}", wb.ret, wb.text ?: ""];
+        wb_free(&wb); return out;
+#else
+        log_record("reply", "heartbeat", 1, "not_compiled", 12);
         return @"{\"ret\":1,\"msg\":\"not_compiled\"}";
 #endif
     }
@@ -354,7 +373,11 @@ static void on_bg_pause_reply(int ret, const char *const *reply, const char *err
 #ifdef HAS_PAUSE_RESUME
     char b[64]; snprintf(b, sizeof(b), "disconnectAfterMs=%u", g_auto_bg_pause_ms);
     log_record("call", "bg_task_pause", 0, b, strlen(b));
+#ifdef HAS_KEEP_RECEIVING
+    logosdelivery_ctx_pause(ctx, g_auto_bg_pause_ms, false, on_bg_pause_reply, bctx);
+#else
     logosdelivery_ctx_pause(ctx, g_auto_bg_pause_ms, on_bg_pause_reply, bctx);
+#endif
 #else
     [application endBackgroundTask:bctx->bgTask];
     free(bctx);
