@@ -1,0 +1,150 @@
+[
+  {
+    "scenario": "s1a_pause_no_discv5",
+    "uid": 10192,
+    "discv5": false,
+    "pause_reply_ret": 0,
+    "race_disconnected_minus_reply_ms": -325,
+    "srv_disc_sec": 0.387,
+    "leaked_during_pause": 0,
+    "backfill_sec": 67.0,
+    "gap1_source": "history",
+    "gap2_source": "history",
+    "uid_quiet_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 0,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 0,
+      "total_bytes": 0
+    },
+    "pcap_quiet": {
+      "counts": {
+        "total": 373,
+        "service_tcp": 88,
+        "service_udp": 0,
+        "dns_one_one_one_one": 4,
+        "dns_other": 4,
+        "udp_other": 182,
+        "tcp_other": 84
+      },
+      "dns_targets": {
+        "1.1.1.1:53(one.one.one.one)": 2,
+        "reply:1.1.1.1:53(one.one.one.one)": 2,
+        "10.0.2.3:53(www.google.com)": 1,
+        "reply:10.0.2.3:53(www.google.com)": 1,
+        "10.0.2.3:53(connectivitycheck.gstatic.com)": 1,
+        "reply:10.0.2.3:53(connectivitycheck.gstatic.com)": 1
+      },
+      "service_endpoints": {
+        "tcp:10.0.2.2:60000->10.0.2.16:52254": 49,
+        "tcp:10.0.2.16:52254->10.0.2.2:60000": 39
+      },
+      "udp_other_top": {
+        "10.0.2.16:36456->142.251.150.119:443": 61,
+        "142.251.150.119:443->10.0.2.16:36456": 49,
+        "10.0.2.16:40235->172.217.114.4:443": 21,
+        "172.217.114.4:443->10.0.2.16:40235": 19,
+        "10.0.2.16:60557->172.217.115.4:443": 7,
+        "172.217.115.4:443->10.0.2.16:60557": 5,
+        "10.0.2.15:5353->224.0.0.251:5353": 4,
+        "fe80::5054:ff:fe12:3456:5353->ff02::fb:5353": 4,
+        "10.0.2.16:5353->224.0.0.251:5353": 4,
+        "fe80::4705:1cc0:e1f9:c85a:5353->ff02::fb:5353": 4,
+        "fe80::c50:45ff:fe03:abf7:5353->ff02::fb:5353": 4
+      }
+    }
+  },
+  {
+    "scenario": "s1b_pause_default_discv5",
+    "uid": 10192,
+    "discv5": null,
+    "pause_reply_ret": 0,
+    "race_disconnected_minus_reply_ms": -327,
+    "srv_disc_sec": 0.399,
+    "leaked_during_pause": 0,
+    "backfill_sec": 66.99,
+    "gap1_source": "history",
+    "gap2_source": "history",
+    "uid_quiet_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 0,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 0,
+      "total_bytes": 0
+    },
+    "pcap_quiet": {
+      "counts": {
+        "total": 80,
+        "service_tcp": 71,
+        "service_udp": 0,
+        "dns_one_one_one_one": 4,
+        "dns_other": 0,
+        "udp_other": 5,
+        "tcp_other": 0
+      },
+      "dns_targets": {
+        "1.1.1.1:53(one.one.one.one)": 2,
+        "reply:1.1.1.1:53(one.one.one.one)": 2
+      },
+      "service_endpoints": {
+        "tcp:10.0.2.2:60000->10.0.2.16:44270": 39,
+        "tcp:10.0.2.16:44270->10.0.2.2:60000": 32
+      },
+      "udp_other_top": {
+        "10.0.2.15:5353->224.0.0.251:5353": 1,
+        "fe80::5054:ff:fe12:3456:5353->ff02::fb:5353": 1,
+        "10.0.2.16:5353->224.0.0.251:5353": 1,
+        "fe80::c50:45ff:fe03:abf7:5353->ff02::fb:5353": 1,
+        "fe80::4705:1cc0:e1f9:c85a:5353->ff02::fb:5353": 1
+      }
+    }
+  },
+  {
+    "scenario": "s1c_pause_discv5_on",
+    "uid": 10192,
+    "discv5": true,
+    "pause_reply_ret": 0,
+    "race_disconnected_minus_reply_ms": -325,
+    "srv_disc_sec": 0.395,
+    "leaked_during_pause": 0,
+    "backfill_sec": 67.0,
+    "gap1_source": "history",
+    "gap2_source": "history",
+    "uid_quiet_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 0,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 0,
+      "total_bytes": 0
+    },
+    "pcap_quiet": {
+      "counts": {
+        "total": 79,
+        "service_tcp": 69,
+        "service_udp": 0,
+        "dns_one_one_one_one": 4,
+        "dns_other": 0,
+        "udp_other": 0,
+        "tcp_other": 6
+      },
+      "dns_targets": {
+        "1.1.1.1:53(one.one.one.one)": 2,
+        "reply:1.1.1.1:53(one.one.one.one)": 2
+      },
+      "service_endpoints": {
+        "tcp:10.0.2.2:60000->10.0.2.16:38158": 38,
+        "tcp:10.0.2.16:38158->10.0.2.2:60000": 31
+      },
+      "udp_other_top": {}
+    }
+  }
+]

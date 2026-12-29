@@ -1,0 +1,78 @@
+[
+  {
+    "scenario": "s2_doze_no_pause",
+    "uid": 10192,
+    "delivered_during_doze": 0,
+    "auto_recovered_without_resume": true,
+    "auto_recovery_sec": 68.17,
+    "sources": {
+      "0x4e318f3caa962a5cf53823ab9e231ed24f67b345558c16937333db31649637a0": "history",
+      "0xf828beaf74e9b75372663716a85425e1b8916f7e89af9b5330f0218f86c9b716": "history"
+    },
+    "uid_doze_packets": {
+      "dns_udp_pkts": 48,
+      "svc_tcp_pkts": 11,
+      "svc_quic_pkts": 2,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 61,
+      "total_bytes": 6204
+    },
+    "pcap_doze": {
+      "counts": {
+        "total": 0,
+        "service_tcp": 0,
+        "service_udp": 0,
+        "dns_one_one_one_one": 0,
+        "dns_other": 0,
+        "udp_other": 0,
+        "tcp_other": 0
+      },
+      "dns_targets": {},
+      "service_endpoints": {},
+      "udp_other_top": {}
+    }
+  },
+  {
+    "scenario": "s3_freeze_no_pause",
+    "uid": 10192,
+    "auto_recovered_without_resume": true,
+    "auto_recovery_sec": 67.07,
+    "sources": {
+      "0x1af06330defb49b11b38a88e5f7b92b644406c48f0ac6da3bd4f6e6f839bd175": "history",
+      "0x2f86a4e6ec05a1b83e794a259bd2d8b6c866059327937bf87dda97a784054702": "history"
+    },
+    "uid_freeze_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 3,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 3,
+      "total_bytes": 120
+    },
+    "pcap_freeze": {
+      "counts": {
+        "total": 17,
+        "service_tcp": 15,
+        "service_udp": 0,
+        "dns_one_one_one_one": 0,
+        "dns_other": 0,
+        "udp_other": 1,
+        "tcp_other": 0
+      },
+      "dns_targets": {},
+      "service_endpoints": {
+        "tcp:10.0.2.2:60000->10.0.2.16:45024": 4,
+        "tcp:10.0.2.16:45024->10.0.2.2:60000": 4,
+        "tcp:10.0.2.16:43928->10.0.2.2:60000": 4,
+        "tcp:10.0.2.2:60000->10.0.2.16:43928": 3
+      },
+      "udp_other_top": {
+        "10.0.2.16:54589->10.0.2.2:5351": 1
+      }
+    }
+  }
+]

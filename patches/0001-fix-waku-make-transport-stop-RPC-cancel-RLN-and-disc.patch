@@ -1,0 +1,4549 @@
+From ff32a7660ac08d8b5736d0d1a6325f4edfe1540d Mon Sep 17 00:00:00 2001
+From: Fabiana Cecin <fabiana@waku.org>
+Date: Tue, 29 Dec 2026 04:10:07 -0300
+Subject: [PATCH 1/2] fix(waku): make transport stop, RPC cancel, RLN, and
+ discovery restartable
+
+* split transport stop from full node stop and cancel stalled RPCs cleanly
+* abort and drain in-flight dials, discovery, RLN, and peer-exchange loops
+* add persistency flush barrier and dynamic RLN validator across restarts
+* add tests
+---
+ .../waku/api/events/health_events.nim         |   5 +
+ .../waku/discovery/discv5_peer_discovery.nim  |  50 ++-
+ .../discovery/external_service_discovery.nim  |  27 +-
+ .../discovery/peer_discovery_interface.nim    |  13 +
+ .../plugin/service_discovery_worker.nim       |  56 ++-
+ .../waku/discovery/service_discovery.nim      |   5 +
+ logos_delivery/waku/discovery/waku_discv5.nim |  17 +-
+ .../waku/discovery/waku_dnsdisc.nim           |   2 +
+ .../waku/discovery/waku_kademlia.nim          |  32 +-
+ logos_delivery/waku/factory/node_factory.nim  |  68 ++--
+ logos_delivery/waku/net/auto_port.nim         |  15 +-
+ logos_delivery/waku/node/delivery_dialer.nim  | 130 +++++--
+ .../node/health_monitor/online_monitor.nim    |   9 +-
+ .../waku/node/peer_manager/peer_manager.nim   |  88 ++++-
+ .../peer_manager/peer_store/peer_storage.nim  |   3 +
+ .../peer_store/waku_peer_storage.nim          |  23 ++
+ .../waku/node/subscription_manager.nim        | 102 +++--
+ logos_delivery/waku/node/waku_metrics.nim     |  85 +++--
+ logos_delivery/waku/node/waku_node.nim        | 164 ++++++--
+ logos_delivery/waku/node/waku_node/filter.nim |  12 +-
+ .../waku/node/waku_node/peer_exchange.nim     |   2 +-
+ logos_delivery/waku/node/waku_node/ping.nim   |  30 +-
+ logos_delivery/waku/node/waku_node/relay.nim  |  24 +-
+ .../waku/persistency/backend_comm.nim         |   2 +
+ .../waku/persistency/backend_sqlite.nim       |  28 ++
+ .../waku/persistency/backend_thread.nim       |  75 ++--
+ .../waku/persistency/persistency.nim          |  76 +++-
+ .../waku/rln/rln_evm/group_manager.nim        | 270 ++++++++++---
+ .../waku/rln/rln_evm/group_manager_base.nim   |  10 +
+ logos_delivery/waku/rln/rln_evm/proof.nim     |  18 +-
+ logos_delivery/waku/rln/rln_evm/rln_evm.nim   |  53 ++-
+ .../waku/rln/rln_evm/rpc_wrapper.nim          |   4 +
+ logos_delivery/waku/rln/rln_plugin.nim        |   6 +
+ logos_delivery/waku/waku_archive/archive.nim  |  10 +-
+ logos_delivery/waku/waku_filter_v2/client.nim |  43 ++-
+ logos_delivery/waku/waku_lightpush/client.nim |   7 +-
+ .../waku/waku_lightpush_legacy/client.nim     |   7 +-
+ .../waku/waku_metadata/protocol.nim           |  74 ++--
+ .../waku/waku_peer_exchange/client.nim        |  25 +-
+ .../waku/waku_peer_exchange/protocol.nim      |   9 +-
+ .../waku/waku_rendezvous/client.nim           |   5 +-
+ .../waku/waku_rendezvous/protocol.nim         |   3 +
+ logos_delivery/waku/waku_store/client.nim     |  10 +-
+ logos_delivery/waku/waku_store/resume.nim     |   9 +-
+ tests/api/test_entry_layer.nim                |   5 +-
+ tests/node/test_wakunode_peer_exchange.nim    |  39 ++
+ tests/node/test_wakunode_restart.nim          | 359 +++++++++++++++++-
+ tests/persistency/test_lifecycle.nim          | 177 ++++++++-
+ tests/test_waku_metadata.nim                  |  48 ++-
+ .../test_external_service_discovery.nim       |  72 ++++
+ tests/waku_discv5/test_waku_discv5.nim        |  35 ++
+ tests/waku_filter_v2/test_waku_client.nim     |  96 +++++
+ .../test_waku_filter_dos_protection.nim       |   8 +-
+ tests/waku_kademlia/test_waku_kademlia.nim    |  16 +
+ tests/waku_lightpush/test_client.nim          |  37 ++
+ tests/waku_store/test_client.nim              |  64 +++-
+ 56 files changed, 2270 insertions(+), 392 deletions(-)
+
+diff --git a/logos_delivery/waku/api/events/health_events.nim b/logos_delivery/waku/api/events/health_events.nim
+index a17fe14a..81c65fb2 100644
+--- a/logos_delivery/waku/api/events/health_events.nim
++++ b/logos_delivery/waku/api/events/health_events.nim
+@@ -25,3 +25,8 @@ EventBroker:
+ EventBroker:
+   type EventProtocolHealthChange* = object
+     protocolHealth*: ProtocolHealth
++
++# Emitted when the mounted RLN backend changes readiness state.
++EventBroker:
++  type EventRlnReadinessChange* = object
++    ready*: bool
+diff --git a/logos_delivery/waku/discovery/discv5_peer_discovery.nim b/logos_delivery/waku/discovery/discv5_peer_discovery.nim
+index 66ce07a4..35dd9db1 100644
+--- a/logos_delivery/waku/discovery/discv5_peer_discovery.nim
++++ b/logos_delivery/waku/discovery/discv5_peer_discovery.nim
+@@ -112,6 +112,21 @@ BrokerImplement Discv5PeerDiscovery of IPeerDiscovery:
+     if self.running:
+       return ok()
+ 
++    var started = false
++    defer:
++      if not started:
++        if self.discoveredListener.isSome():
++          let listener = self.discoveredListener.get()
++          self.discoveredListener = Opt.none(PeersDiscoveredEventListener)
++          await noCancel PeersDiscoveredEvent.dropListener(self.nodeCtx, listener)
++        if not self.inner.isNil():
++          let inner = self.inner
++          self.inner = nil
++          try:
++            await noCancel inner.stop()
++          except CatchableError as e:
++            debug "discv5 backend: cleanup after failed start failed", error = e.msg
++
+     ## Node state is resolved through the getter brokers; by the time the
+     ## node start sequence reaches discovery the providers are installed.
+     let enrRecord = ?GetNodeEnr.request(self.nodeCtx)
+@@ -119,10 +134,15 @@ BrokerImplement Discv5PeerDiscovery of IPeerDiscovery:
+     let dynamicBootstrapNodes = ?GetDynamicBootstrapNodes.request(self.nodeCtx)
+     let nodeKey = ?GetNodeKey.request(self.nodeCtx)
+ 
+-    self.inner = ?await setupAndStartDiscv5(
+-      enrRecord, peerManager, self.conf, dynamicBootstrapNodes, self.rng, nodeKey,
+-      self.listenAddress,
+-    )
++    let discv5Res =
++      try:
++        await setupAndStartDiscv5(
++          enrRecord, peerManager, self.conf, dynamicBootstrapNodes, self.rng, nodeKey,
++          self.listenAddress,
++        )
++      except CancelledError:
++        return err("discv5 backend: start cancelled")
++    self.inner = ?discv5Res
+ 
+     # Bridge the node-level event onto the instance-scoped interface event,
+     # on the node's context only; dropped again in stopDiscovery.
+@@ -140,23 +160,26 @@ BrokerImplement Discv5PeerDiscovery of IPeerDiscovery:
+       )
+     )
+     self.running = true
++    started = true
+     ok()
+ 
+   method stopDiscovery(
+       self: Discv5PeerDiscovery
+   ): Future[Result[void, string]] {.async.} =
+-    if not self.running:
++    if not self.running and self.inner.isNil():
+       return ok()
+     self.running = false
+     if self.discoveredListener.isSome():
+-      await PeersDiscoveredEvent.dropListener(
+-        self.nodeCtx, self.discoveredListener.get()
+-      )
++      let listener = self.discoveredListener.get()
+       self.discoveredListener = Opt.none(PeersDiscoveredEventListener)
+-    try:
+-      await self.inner.stop()
+-    except CatchableError:
+-      return err("discv5 backend: stop failed: " & getCurrentExceptionMsg())
++      await PeersDiscoveredEvent.dropListener(self.nodeCtx, listener)
++    let inner = self.inner
++    self.inner = nil
++    if not inner.isNil():
++      try:
++        await inner.stop()
++      except CatchableError:
++        return err("discv5 backend: stop failed: " & getCurrentExceptionMsg())
+     ok()
+ 
+   method lookupServicePeers(
+@@ -226,7 +249,10 @@ BrokerImplement Discv5PeerDiscovery of IPeerDiscovery:
+       return err("discv5 backend: not running")
+     var records: seq[waku_enr.Record]
+     for entry in entries:
++      let before = records.len
+       addBootstrapNode(entry, records) # logs and skips invalid entries
++      if records.len > before and entry notin self.conf.bootstrapNodes:
++        self.conf.bootstrapNodes.add(entry)
+     if records.len > 0:
+       self.inner.updateBootstrapRecords(self.inner.protocol.bootstrapRecords & records)
+     ok()
+diff --git a/logos_delivery/waku/discovery/external_service_discovery.nim b/logos_delivery/waku/discovery/external_service_discovery.nim
+index 7ef0f080..172e321c 100644
+--- a/logos_delivery/waku/discovery/external_service_discovery.nim
++++ b/logos_delivery/waku/discovery/external_service_discovery.nim
+@@ -530,9 +530,29 @@ BrokerImplement ExternalServiceDiscovery of IPeerDiscovery:
+     PluginStopAdvertising.setRequestTimeout(verbTimeout)
+     PluginRegisterInterest.setRequestTimeout(verbTimeout)
+     PluginUnregisterInterest.setRequestTimeout(verbTimeout)
+-    ?(await PluginStart.requestCancellable(self.workerCtx).respFut)
++    var started = false
++    defer:
++      if not started:
++        # Worker exit stops the plugin itself if PluginStart succeeded.
++        let grace = plugin.requestTimeout() + WorkerStopGraceMargin
++        let workerRes = await noCancel self.worker.stop(grace)
++        if workerRes.isErr():
++          self.abandonedWorkers.add(self.worker)
++          self.worker = ServiceDiscoveryWorker.new()
++          self.workerCtx = NewBrokerContext()
++
++    # Await `join()` so cancellation cancels the worker request under raises: [].
++    let startReq = PluginStart.requestCancellable(self.workerCtx)
++    try:
++      await startReq.respFut.join()
++    except CancelledError:
++      startReq.respFut.cancelSoon()
++      await noCancel startReq.respFut.join()
++      return err("external discovery backend: start cancelled")
++    ?(startReq.respFut.value())
+ 
+     self.running = true
++    started = true
+ 
+     ## A new session: everything wanted, including what a verb recorded before
+     ## this start, is handed over again. libp2p outlives our session, so it may
+@@ -598,6 +618,7 @@ BrokerImplement ExternalServiceDiscovery of IPeerDiscovery:
+       self.abandonedWorkers.add(self.worker)
+       self.worker = ServiceDiscoveryWorker.new()
+       self.workerCtx = NewBrokerContext()
++    self.reapAbandoned()
+     if stopRes.isErr(): stopRes else: workerRes
+ 
+   method lookupServicePeers(
+@@ -650,7 +671,9 @@ BrokerImplement ExternalServiceDiscovery of IPeerDiscovery:
+   method stopAdvertising(
+       self: ExternalServiceDiscovery, key: string
+   ): Future[Result[void, string]] {.async.} =
+-    ## Best effort: a plugin that is not up yet cannot hold the advert either.
++    ## Best effort: skip the plugin call when this session never held the advert.
++    if key notin self.adverts:
++      return ok()
+     self.adverts.del(key)
+     if self.running:
+       (await PluginStopAdvertising.requestCancellable(self.workerCtx, key).respFut).isOkOr:
+diff --git a/logos_delivery/waku/discovery/peer_discovery_interface.nim b/logos_delivery/waku/discovery/peer_discovery_interface.nim
+index 99cbb97f..15823b9f 100644
+--- a/logos_delivery/waku/discovery/peer_discovery_interface.nim
++++ b/logos_delivery/waku/discovery/peer_discovery_interface.nim
+@@ -119,4 +119,17 @@ BrokerInterface(IPeerDiscovery):
+       entries: seq[string]
+     ): Future[Result[void, string]] {.async.}
+ 
++proc startDiscoveryCancellable*(
++    discovery: IPeerDiscovery
++): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
++  ## Runs `startDiscovery` while propagating caller `CancelledError`.
++  # TODO: workaround nim-brokers BrokerInterface swallows CancelledError.
++  let fut = discovery.startDiscovery()
++  try:
++    await fut.join()
++  except CancelledError as exc:
++    await noCancel fut.cancelAndWait()
++    raise exc
++  return fut.value()
++
+ {.pop.}
+diff --git a/logos_delivery/waku/discovery/plugin/service_discovery_worker.nim b/logos_delivery/waku/discovery/plugin/service_discovery_worker.nim
+index c1670b74..e8bcc470 100644
+--- a/logos_delivery/waku/discovery/plugin/service_discovery_worker.nim
++++ b/logos_delivery/waku/discovery/plugin/service_discovery_worker.nim
+@@ -11,6 +11,7 @@
+ import std/[json, base64]
+ import chronos, chronicles, results
+ import brokers/broker_context
++import brokers/internal/mt_broker_common
+ import
+   logos_delivery/waku/discovery/peer_discovery_interface,
+   logos_delivery/waku/discovery/plugin/service_discovery_accessor
+@@ -115,16 +116,15 @@ proc takeJson(plugin: ServiceDiscoveryPlugin, outJson: cstring): string =
+   result = $outJson
+   plugin.freeString(plugin.pluginCtx, outJson)
+ 
+-proc clearProviders(ctx: BrokerContext) =
+-  ## Removes this context's (mt) buckets; called by the owning thread only.
+-  PluginStart.clearProvider(ctx)
+-  PluginStop.clearProvider(ctx)
+-  PluginLookup.clearProvider(ctx)
+-  PluginRandomLookup.clearProvider(ctx)
+-  PluginStartAdvertising.clearProvider(ctx)
+-  PluginStopAdvertising.clearProvider(ctx)
+-  PluginRegisterInterest.clearProvider(ctx)
+-  PluginUnregisterInterest.clearProvider(ctx)
++proc releaseThreadDispatcher() =
++  ## Closes this worker thread's chronos selector and wake-up fds before exit.
++  teardownBrokerThread()
++  when declared(closeThreadDispatcher):
++    let diagnostic = closeThreadDispatcher()
++    if diagnostic.isSome():
++      error "discovery worker dispatcher did not close cleanly", err = diagnostic.get()
++  else:
++    closeThreadDispatcherSelector()
+ 
+ proc workerMain(arg: WorkerArg) {.thread.} =
+   ## Owns a chronos loop for one discovery session; that node's MT brokers
+@@ -140,14 +140,20 @@ proc workerMain(arg: WorkerArg) {.thread.} =
+   # thread makes registration fail, which is why a thread hands its buckets
+   # back on exit and an abandoned one is replaced on a fresh context.
+ 
++  var pluginActive = false
++
+   discard PluginStart.reprovideIt(ctx):
++    if arg.shutdown[].load():
++      return err("service discovery worker stopping")
+     var errBuf = newString(LdDiscoErrBufLen)
+     let rc = plugin.start(plugin.pluginCtx, errBuf.cstring, errBuf.len.csize_t)
+     if rc != LdDiscoOk:
+       return err(readErr(errBuf, rc, "start"))
++    pluginActive = true
+     ok()
+ 
+   discard PluginStop.reprovideIt(ctx):
++    pluginActive = false
+     var errBuf = newString(LdDiscoErrBufLen)
+     let rc = plugin.stop(plugin.pluginCtx, errBuf.cstring, errBuf.len.csize_t)
+     if rc != LdDiscoOk:
+@@ -155,6 +161,8 @@ proc workerMain(arg: WorkerArg) {.thread.} =
+     ok()
+ 
+   discard PluginLookup.reprovideIt(ctx):
++    if arg.shutdown[].load():
++      return err("service discovery worker stopping")
+     var
+       errBuf = newString(LdDiscoErrBufLen)
+       outJson: cstring = nil
+@@ -171,6 +179,8 @@ proc workerMain(arg: WorkerArg) {.thread.} =
+     parsePeers(plugin.takeJson(outJson))
+ 
+   discard PluginRandomLookup.reprovideIt(ctx):
++    if arg.shutdown[].load():
++      return err("service discovery worker stopping")
+     var
+       errBuf = newString(LdDiscoErrBufLen)
+       outJson: cstring = nil
+@@ -182,6 +192,8 @@ proc workerMain(arg: WorkerArg) {.thread.} =
+     parsePeers(plugin.takeJson(outJson))
+ 
+   discard PluginStartAdvertising.reprovideIt(ctx):
++    if arg.shutdown[].load():
++      return err("service discovery worker stopping")
+     var
+       errBuf = newString(LdDiscoErrBufLen)
+       dataCopy = data
+@@ -206,6 +218,8 @@ proc workerMain(arg: WorkerArg) {.thread.} =
+     ok()
+ 
+   discard PluginStopAdvertising.reprovideIt(ctx):
++    if arg.shutdown[].load():
++      return err("service discovery worker stopping")
+     var errBuf = newString(LdDiscoErrBufLen)
+     let rc = plugin.stopAdvertising(
+       plugin.pluginCtx, key.cstring, errBuf.cstring, errBuf.len.csize_t
+@@ -215,6 +229,8 @@ proc workerMain(arg: WorkerArg) {.thread.} =
+     ok()
+ 
+   discard PluginRegisterInterest.reprovideIt(ctx):
++    if arg.shutdown[].load():
++      return err("service discovery worker stopping")
+     var errBuf = newString(LdDiscoErrBufLen)
+     let rc = plugin.registerInterest(
+       plugin.pluginCtx, key.cstring, errBuf.cstring, errBuf.len.csize_t
+@@ -224,6 +240,8 @@ proc workerMain(arg: WorkerArg) {.thread.} =
+     ok()
+ 
+   discard PluginUnregisterInterest.reprovideIt(ctx):
++    if arg.shutdown[].load():
++      return err("service discovery worker stopping")
+     var errBuf = newString(LdDiscoErrBufLen)
+     let rc = plugin.unregisterInterest(
+       plugin.pluginCtx, key.cstring, errBuf.cstring, errBuf.len.csize_t
+@@ -253,14 +271,16 @@ proc workerMain(arg: WorkerArg) {.thread.} =
+       break
+   waitFor ticker.cancelAndWait()
+ 
+-  ## Hand the (mt) buckets back before the thread dies. Without this the
+-  ## registry keeps pointing at a thread that has been joined, and the next
+-  ## worker for this context could never take over. An abandoned thread hands
+-  ## them back too (brokers does it on thread exit regardless): any request
+-  ## still outstanding on its context fails at once, and by then the backend
+-  ## has stopped issuing requests there and has moved its successor to a
+-  ## fresh context.
+-  clearProviders(ctx)
++  # teardownBrokerThread retires owned providers and frees ring/slab/pool buffers.
++  releaseThreadDispatcher()
++
++  if pluginActive:
++    var errBuf = newString(LdDiscoErrBufLen)
++    let rc = plugin.stop(plugin.pluginCtx, errBuf.cstring, errBuf.len.csize_t)
++    if rc != LdDiscoOk:
++      warn "service discovery worker failed to stop plugin on exit",
++        ctx = $ctx, error = readErr(errBuf, rc, "stop")
++    pluginActive = false
+ 
+   info "service discovery worker stopped", ctx = $ctx
+   ## Last touch of shared memory: after this `stop` may free the flags.
+diff --git a/logos_delivery/waku/discovery/service_discovery.nim b/logos_delivery/waku/discovery/service_discovery.nim
+index 8e1f9ad3..3cbd4cfb 100644
+--- a/logos_delivery/waku/discovery/service_discovery.nim
++++ b/logos_delivery/waku/discovery/service_discovery.nim
+@@ -68,6 +68,10 @@ BrokerImplement ServicePeerDiscovery of IPeerDiscovery:
+     if self.running:
+       return ok()
+     await self.inner.start()
++    var started = false
++    defer:
++      if not started:
++        await noCancel self.inner.stop()
+ 
+     # Bridge the node-level event onto the instance-scoped interface event,
+     # on the node's context only; dropped again in stopDiscovery.
+@@ -85,6 +89,7 @@ BrokerImplement ServicePeerDiscovery of IPeerDiscovery:
+       )
+     )
+     self.running = true
++    started = true
+     ok()
+ 
+   method stopDiscovery(
+diff --git a/logos_delivery/waku/discovery/waku_discv5.nim b/logos_delivery/waku/discovery/waku_discv5.nim
+index 3fd5ccf4..ed2bfa22 100644
+--- a/logos_delivery/waku/discovery/waku_discv5.nim
++++ b/logos_delivery/waku/discovery/waku_discv5.nim
+@@ -71,6 +71,7 @@ type WakuDiscoveryV5* = ref object
+     ## subscription changes on.
+   shardSubListener: Opt[ShardSubscribedEventListener]
+   shardUnsubListener: Opt[ShardUnsubscribedEventListener]
++  searchLoopHandle: Future[void]
+ 
+ proc shardingPredicate*(
+     record: Record, bootnodes: seq[Record] = @[]
+@@ -333,7 +334,7 @@ proc start*(wd: WakuDiscoveryV5): Future[Result[void, string]] {.async: (raises:
+   trace "Start discv5 service"
+   wd.protocol.start()
+ 
+-  asyncSpawn wd.searchLoop()
++  wd.searchLoopHandle = wd.searchLoop()
+ 
+   ## Mirror the node's shard subscriptions into our ENR. Handler bodies must
+   ## stay suspension-free: listeners are spawned per emit, so an await here
+@@ -368,6 +369,10 @@ proc stop*(wd: WakuDiscoveryV5): Future[void] {.async.} =
+ 
+   wd.listening = false
+ 
++  if not wd.searchLoopHandle.isNil():
++    await wd.searchLoopHandle.cancelAndWait()
++    wd.searchLoopHandle = nil
++
+   wd.shardSubListener.ifValue(handle):
+     await ShardSubscribedEvent.dropListener(wd.brokerCtx, handle)
+   wd.shardSubListener = Opt.none(ShardSubscribedEventListener)
+@@ -471,7 +476,7 @@ proc setupAndStartDiscv5*(
+     rng: crypto.Rng,
+     key: crypto.PrivateKey,
+     p2pListenAddress: IpAddress,
+-): Future[Result[WakuDiscoveryV5, string]] {.async: (raises: []).} =
++): Future[Result[WakuDiscoveryV5, string]] {.async: (raises: [CancelledError]).} =
+   ## Construct and start a `WakuDiscoveryV5` instance, handling auto-port
+   ## retry when the caller asks for `udpPort == 0`.
+   proc attempt(
+@@ -488,7 +493,13 @@ proc setupAndStartDiscv5*(
+       return err("failed to start discovery, attempt: " & startRes.error)
+     return ok(wd)
+ 
+-  let wd = (await tryWithAutoPort[WakuDiscoveryV5](conf.udpPort, attempt)).valueOr:
++  proc abandon(wd: WakuDiscoveryV5) {.async: (raises: []).} =
++    try:
++      await noCancel wd.stop()
++    except CatchableError as e:
++      debug "Failed to stop abandoned discv5 instance", error = e.msg
++
++  let wd = (await tryWithAutoPort[WakuDiscoveryV5](conf.udpPort, attempt, abandon)).valueOr:
+     return err("setupAndStartDiscv5: " & error)
+   return ok(wd)
+ 
+diff --git a/logos_delivery/waku/discovery/waku_dnsdisc.nim b/logos_delivery/waku/discovery/waku_dnsdisc.nim
+index b5c18d75..e0463e7d 100644
+--- a/logos_delivery/waku/discovery/waku_dnsdisc.nim
++++ b/logos_delivery/waku/discovery/waku_dnsdisc.nim
+@@ -52,6 +52,8 @@ proc findPeers*(
+   var tree: Tree
+   try:
+     tree = (await syncTree(wdd.resolver, wdd.client.loc)).tryGet()
++  except CancelledError as exc:
++    raise exc
+   except Exception:
+     debug "Failed to synchronise client tree"
+     logos_delivery_dnsdisc_errors.inc(labelValues = ["tree_sync_failure"])
+diff --git a/logos_delivery/waku/discovery/waku_kademlia.nim b/logos_delivery/waku/discovery/waku_kademlia.nim
+index bd0b0960..013bed63 100644
+--- a/logos_delivery/waku/discovery/waku_kademlia.nim
++++ b/logos_delivery/waku/discovery/waku_kademlia.nim
+@@ -168,12 +168,14 @@ proc runRandomLookupLoop(self: WakuKademlia) {.async: (raises: [CancelledError])
+   while true:
+     await sleepAsync(self.randomLookupInterval)
+ 
+-    let recordsRes = catch:
+-      (await self.protocol.lookupRandom())
+-
+-    let records = recordsRes.valueOr:
+-      debug "Random lookup failed", error
+-      continue
++    let records =
++      try:
++        await self.protocol.lookupRandom()
++      except CancelledError as exc:
++        raise exc
++      except CatchableError as exc:
++        debug "Random lookup failed", error = exc.msg
++        continue
+ 
+     let discovered = self.processRecords(records, "random walk")
+ 
+@@ -206,7 +208,15 @@ proc runServiceLookupLoop(self: WakuKademlia) {.async: (raises: [CancelledError]
+ 
+     let futs = self.servicesToDiscover.mapIt(self.lookupServicePeers(it))
+ 
+-    let finishedFuts = await allFinished(futs)
++    let finishedFuts =
++      try:
++        await allFinished(futs)
++      except CancelledError as exc:
++        for fut in futs:
++          if not fut.finished():
++            fut.cancelSoon()
++        let _ = await noCancel allFinished(futs)
++        raise exc
+ 
+     var discovered: seq[RemotePeerInfo]
+     for fut in finishedFuts:
+@@ -333,14 +343,18 @@ proc stopLoop(loop: Future[void], name: string) {.async: (raises: []).} =
+     warn "kademlia lookup loop did not stop in time, leaving it behind", loop = name
+ 
+ proc stop*(self: WakuKademlia) {.async: (raises: []).} =
++  var stopFuts: seq[Future[void]]
+   if not self.serviceLookupLoop.isNil():
+-    await stopLoop(self.serviceLookupLoop, "service lookup")
++    stopFuts.add(stopLoop(self.serviceLookupLoop, "service lookup"))
+     self.serviceLookupLoop = nil
+ 
+   if not self.randomLookupLoop.isNil():
+-    await stopLoop(self.randomLookupLoop, "random lookup")
++    stopFuts.add(stopLoop(self.randomLookupLoop, "random lookup"))
+     self.randomLookupLoop = nil
+ 
++  if stopFuts.len > 0:
++    await noCancel allFutures(stopFuts)
++
+   ## Stopped services stay marked as provided upstream and a restart rejects
+   ## them, so stop advertising them here. noCancel: a cancelled stop must finish.
+   for serviceId in self.servicesToAdvertise.keys.toSeq():
+diff --git a/logos_delivery/waku/factory/node_factory.nim b/logos_delivery/waku/factory/node_factory.nim
+index 4d6de1c8..bbf75426 100644
+--- a/logos_delivery/waku/factory/node_factory.nim
++++ b/logos_delivery/waku/factory/node_factory.nim
+@@ -159,6 +159,39 @@ func metricTopicLabels(conf: WakuConf): TopicLabels =
+       shards.add(shard)
+   return TopicLabels.init(conf.clusterId, shards)
+ 
++proc mountConfiguredRln*(
++    node: WakuNode, conf: WakuConf
++): Future[Result[void, string]] {.async.} =
++  ## Mounts the configured RLN backend when none is mounted yet.
++  if node.rlnPlugin.isSome():
++    return ok()
++
++  let onFatalErrorAction = proc(msg: string) {.gcsafe, closure.} =
++    error "Unrecoverable error occurred", error = msg
++    quit(QuitFailure)
++
++  let rlnDescriptors = [
++    rlnLezDescriptor(),
++    rlnEvmDescriptor(conf.rlnEvmConf, onFatalErrorAction, node.brokerCtx),
++  ]
++
++  let selectedRln = selectRlnPlugin(rlnDescriptors, conf.rlnRelay).valueOr:
++    return err("failed call selectRlnPlugin: " & $error)
++
++  if selectedRln.isNone():
++    info "No RLN backend configured; RLN is off"
++    return ok()
++
++  when defined(disable_rln):
++    return err("the configuration enables RLN relay, but this build has -d:disable_rln")
++  else:
++    let descriptor = selectedRln.get()
++    info "Mounting RLN backend", backend = descriptor.name
++    let mounted = (await descriptor.mount()).valueOr:
++      return err("failed to mount RLN backend" & $error)
++    node.mountRln(mounted, RlnCommonConf(disableValidation: conf.rlnDisableValidation))
++    return ok()
++
+ proc setupProtocols(
+     node: WakuNode, conf: WakuConf
+ ): Future[Result[void, string]] {.async.} =
+@@ -345,33 +378,7 @@ proc setupProtocols(
+   except CatchableError:
+     return err("failed to mount libp2p ping protocol: " & getCurrentExceptionMsg())
+ 
+-  # RLN backend selected by configuration source: each descriptor probes
+-  # whether its own source is present — host callbacks installed over the C
+-  # ABI (`logosdelivery_rln_set_plugin`) for the external backend, CLI/preset
+-  # configuration for the on-chain one. With no source present the node starts
+-  # without RLN.
+-  let rlnDescriptors = [
+-    rlnLezDescriptor(),
+-    rlnEvmDescriptor(conf.rlnEvmConf, onFatalErrorAction, node.brokerCtx),
+-  ]
+-
+-  let selectedRln = selectRlnPlugin(rlnDescriptors, conf.rlnRelay).valueOr:
+-    return err("failed call selectRlnPlugin: " & $error)
+-
+-  if selectedRln.isNone():
+-    info "No RLN backend configured; RLN is off"
+-  else:
+-    when defined(disable_rln):
+-      return
+-        err("the configuration enables RLN relay, but this build has -d:disable_rln")
+-    else:
+-      let descriptor = selectedRln.get()
+-      info "Mounting RLN backend", backend = descriptor.name
+-      let mounted = (await descriptor.mount()).valueOr:
+-        return err("failed to mount RLN backend" & $error)
+-      node.mountRln(
+-        mounted, RlnCommonConf(disableValidation: conf.rlnDisableValidation)
+-      )
++  ?(await node.mountConfiguredRln(conf))
+ 
+   # NOTE Must be mounted after relay
+   if conf.lightPush:
+@@ -496,8 +503,11 @@ proc startNode*(
+     var desiredOutDegree = DefaultPXNumPeersReq
+     if not node.wakuRelay.isNil() and node.wakuRelay.parameters.d.uint64() > 0:
+       desiredOutDegree = node.wakuRelay.parameters.d.uint64()
+-    (await node.fetchPeerExchangePeers(desiredOutDegree)).isOkOr:
+-      debug "error while fetching peers from peer exchange", error = error
++    try:
++      (await node.fetchPeerExchangePeers(desiredOutDegree)).isOkOr:
++        debug "error while fetching peers from peer exchange", error = error
++    except CancelledError:
++      return err("cancelled during peer exchange bootstrap")
+ 
+   # TODO: behavior described by comment is undesired. PX as client should be used in tandem with discv5.
+   #
+diff --git a/logos_delivery/waku/net/auto_port.nim b/logos_delivery/waku/net/auto_port.nim
+index 3191b25a..96f9967f 100644
+--- a/logos_delivery/waku/net/auto_port.nim
++++ b/logos_delivery/waku/net/auto_port.nim
+@@ -16,7 +16,8 @@ proc getAutoPort(): uint16 =
+ proc tryWithAutoPort*[T](
+     startingPort: Port,
+     attempt: proc(p: Port): Future[Result[T, string]] {.async: (raises: []).},
+-): Future[Result[T, string]] {.async: (raises: []).} =
++    onAbandon: proc(v: T): Future[void] {.async: (raises: []).} = nil,
++): Future[Result[T, string]] {.async: (raises: [CancelledError]).} =
+   ## If `startingPort == Port(0)`, call `attempt` up to `AutoPortRetryCount`
+   ## times with random ports. Otherwise call it once with `startingPort`.
+   ## Returns the first ok or the last err.
+@@ -35,11 +36,15 @@ proc tryWithAutoPort*[T](
+         if await fut.withTimeout(AutoPortAttemptTimeout):
+           await fut
+         else:
+-          fut.cancelSoon()
++          await noCancel fut.cancelAndWait()
++          if fut.completed() and fut.value.isOk() and not onAbandon.isNil():
++            await noCancel onAbandon(fut.value.get())
+           Result[T, string].err("bind attempt timed out")
+-      except CancelledError:
+-        fut.cancelSoon()
+-        Result[T, string].err("bind attempt cancelled")
++      except CancelledError as exc:
++        await noCancel fut.cancelAndWait()
++        if fut.completed() and fut.value.isOk() and not onAbandon.isNil():
++          await noCancel onAbandon(fut.value.get())
++        raise exc
+     if res.isOk():
+       return ok(res.get())
+     lastErr = res.error
+diff --git a/logos_delivery/waku/node/delivery_dialer.nim b/logos_delivery/waku/node/delivery_dialer.nim
+index 307282e6..96ad84f1 100644
+--- a/logos_delivery/waku/node/delivery_dialer.nim
++++ b/logos_delivery/waku/node/delivery_dialer.nim
+@@ -32,12 +32,22 @@ proc sortQuicFirst(addrs: seq[MultiAddress]): seq[MultiAddress] =
+     return quicAddrs[0 .. 0] & otherAddrs
+   return quicAddrs & otherAddrs
+ 
+-type QuicDialBudget = ref object of Transport
+-  ## The dialer's view of the quic transport: bounds the outgoing handshake
+-  ## only. Identify and metadata then run on an established connection, outside
+-  ## the budget. The switch keeps the unwrapped transport for listening.
+-  quic: Transport
+-  dialTimeout: Duration
++const DialCancelled = "dial cancelled: the node is stopping or paused"
++
++type
++  DeliveryDialer* = ref object of Dialer
++    ## Logos Delivery dial policy layer replacing the switch dialer.
++    ## Dials QUIC addresses before TCP and bounds QUIC handshakes.
++    aborted: bool
++    abortEvent: AsyncEvent
++    activeDials: seq[FutureBase]
++
++  QuicDialBudget = ref object of Transport
++    ## Dialer view of QUIC transport that bounds only the outgoing handshake.
++    ## Identify and metadata run afterward; the switch keeps the raw transport.
++    quic: Transport
++    dialTimeout: Duration
++    dialer: DeliveryDialer
+ 
+ method handles*(
+     self: QuicDialBudget, address: MultiAddress
+@@ -51,6 +61,8 @@ method dial*(
+     peerId: Opt[PeerId] = Opt.none(PeerId),
+     dir: Direction = Direction.Out,
+ ): Future[RawConn] {.async: (raises: [transport.TransportError, CancelledError]).} =
++  if not self.dialer.isNil() and self.dialer.aborted:
++    raise newException(TransportDialError, DialCancelled)
+   # An inbound-direction dial is DCUtR's hole punch, which loops until DCUtR
+   # cancels it.
+   if dir != Direction.Out:
+@@ -67,21 +79,15 @@ method upgrade*(
+ ): Future[Muxer] {.async: (raises: [CancelledError, LPError], raw: true).} =
+   self.quic.upgrade(conn, peerId)
+ 
+-const DialCancelled = "dial cancelled: the node is stopping or paused"
+-
+-type DeliveryDialer* = ref object of Dialer
+-  ## Logos Delivery dial policy layer. Replaces the switch dialer, so connect
+-  ## and dial go through here. Dials quic addresses before tcp, and bounds the
+-  ## quic handshake so tcp is still tried when quic does not answer.
+-  aborted: bool
+-  abortEvent: AsyncEvent
+-
+ proc install*(
+     T: typedesc[DeliveryDialer], switch: Switch, quicDialTimeout = QuicDialTimeout
+ ) =
++  var budgets: seq[QuicDialBudget]
+   let transports = switch.transports.mapIt(
+     if it of QuicTransport:
+-      Transport(QuicDialBudget(quic: it, dialTimeout: quicDialTimeout))
++      let b = QuicDialBudget(quic: it, dialTimeout: quicDialTimeout)
++      budgets.add(b)
++      Transport(b)
+     else:
+       it
+   )
+@@ -92,8 +98,22 @@ proc install*(
+     )
+   )
+   dialer.abortEvent = newAsyncEvent()
++  for b in budgets:
++    b.dialer = dialer
+   switch.dialer = dialer
+ 
++proc trackDial(self: DeliveryDialer, dial: FutureBase) =
++  ## Keeps in-flight dials reachable so shutdown can drain them before transport stop.
++  if dial.finished():
++    return
++  self.activeDials.add(dial)
++  proc removeOnDone(_: pointer) {.gcsafe, raises: [].} =
++    let idx = self.activeDials.find(dial)
++    if idx >= 0:
++      self.activeDials.delete(idx)
++
++  dial.addCallback(removeOnDone)
++
+ proc abortDials*(switch: Switch) =
+   ## Fails the dials in flight and the next ones. A protocol that stops with the
+   ## switch waits, under `noCancel`, for the dials it started, and a dial to a
+@@ -104,6 +124,18 @@ proc abortDials*(switch: Switch) =
+     dialer.aborted = true
+     dialer.abortEvent.fire()
+ 
++proc waitAbortedDials*(switch: Switch) {.async: (raises: []).} =
++  ## Waits for aborted dials to unwind before transports close their endpoints.
++  if not (switch.dialer of DeliveryDialer):
++    return
++  let dialer = DeliveryDialer(switch.dialer)
++  let pending = dialer.activeDials
++  for dial in pending:
++    if not dial.finished():
++      dial.cancelSoon()
++  if pending.len > 0:
++    await noCancel allFutures(pending)
++
+ proc resumeDials*(switch: Switch) =
+   if switch.dialer of DeliveryDialer:
+     let dialer = DeliveryDialer(switch.dialer)
+@@ -117,9 +149,9 @@ func dialsAborted*(switch: Switch): bool =
+ proc finishesBeforeAbort(
+     self: DeliveryDialer, dial: FutureBase
+ ): Future[bool] {.async: (raises: [CancelledError]).} =
+-  ## False once `abortDials` ran first, including before the call: the event
+-  ## then stays set, so the dial is cancelled at once and left to wind down on
+-  ## its own.
++  ## False once `abortDials` ran first, including before the call.
++  ## The dial is cancelled at once and drained by `waitAbortedDials`.
++  self.trackDial(dial)
+   let aborted = self.abortEvent.wait()
+   try:
+     discard await race(dial, aborted)
+@@ -128,11 +160,43 @@ proc finishesBeforeAbort(
+     aborted.cancelSoon()
+     raise e
+   aborted.cancelSoon()
+-  if not dial.finished():
++  if self.aborted or not dial.finished():
+     dial.cancelSoon()
+     return false
+   return true
+ 
++proc resetDialedStream(
++    dial: Future[Stream].Raising([DialFailedError, CancelledError])
++) {.async: (raises: []).} =
++  ## Resets a stream whose dial completed on the same tick as a cancel or abort.
++  if dial.completed():
++    await dial.value().reset()
++    return
++  proc resetOnDone(_: pointer) {.gcsafe, raises: [].} =
++    if dial.completed():
++      asyncSpawn dial.value().reset()
++
++  dial.addCallback(resetOnDone)
++  dial.cancelSoon()
++
++proc finishStreamBeforeAbort(
++    self: DeliveryDialer,
++    dial: Future[Stream].Raising([DialFailedError, CancelledError]),
++): Future[Stream] {.async: (raises: [DialFailedError, CancelledError]).} =
++  self.trackDial(dial)
++  let aborted = self.abortEvent.wait()
++  try:
++    discard await race(dial, aborted)
++  except CancelledError as e:
++    aborted.cancelSoon()
++    await noCancel resetDialedStream(dial)
++    raise e
++  aborted.cancelSoon()
++  if self.aborted or not dial.finished():
++    await noCancel resetDialedStream(dial)
++    raise newException(DialFailedError, DialCancelled)
++  return await dial
++
+ method connect*(
+     self: DeliveryDialer,
+     peerId: PeerId,
+@@ -142,6 +206,8 @@ method connect*(
+     dir = Direction.Out,
+     bypassBackoff = false,
+ ) {.async: (raises: [DialFailedError, CancelledError]).} =
++  if self.aborted:
++    raise newException(DialFailedError, DialCancelled)
+   let dial = procCall Dialer(self).connect(
+     peerId, sortQuicFirst(addrs), forceDial, reuseConnection, dir, bypassBackoff
+   )
+@@ -149,6 +215,24 @@ method connect*(
+     raise newException(DialFailedError, DialCancelled)
+   await dial
+ 
++method connect*(
++    self: DeliveryDialer, address: MultiAddress, allowUnknownPeerId = false
++): Future[PeerId] {.async: (raises: [DialFailedError, CancelledError]).} =
++  if self.aborted:
++    raise newException(DialFailedError, DialCancelled)
++  let dial = procCall Dialer(self).connect(address, allowUnknownPeerId)
++  if not await self.finishesBeforeAbort(dial):
++    raise newException(DialFailedError, DialCancelled)
++  return await dial
++
++method dial*(
++    self: DeliveryDialer, peerId: PeerId, protos: seq[string]
++): Future[Stream] {.async: (raises: [DialFailedError, CancelledError]).} =
++  if self.aborted:
++    raise newException(DialFailedError, DialCancelled)
++  let dial = procCall Dialer(self).dial(peerId, protos)
++  return await self.finishStreamBeforeAbort(dial)
++
+ method dial*(
+     self: DeliveryDialer,
+     peerId: PeerId,
+@@ -156,7 +240,7 @@ method dial*(
+     protos: seq[string],
+     forceDial = false,
+ ): Future[Stream] {.async: (raises: [DialFailedError, CancelledError]).} =
+-  let dial = procCall Dialer(self).dial(peerId, sortQuicFirst(addrs), protos, forceDial)
+-  if not await self.finishesBeforeAbort(dial):
++  if self.aborted:
+     raise newException(DialFailedError, DialCancelled)
+-  return await dial
++  let dial = procCall Dialer(self).dial(peerId, sortQuicFirst(addrs), protos, forceDial)
++  return await self.finishStreamBeforeAbort(dial)
+diff --git a/logos_delivery/waku/node/health_monitor/online_monitor.nim b/logos_delivery/waku/node/health_monitor/online_monitor.nim
+index ed01e492..7e6b1f3a 100644
+--- a/logos_delivery/waku/node/health_monitor/online_monitor.nim
++++ b/logos_delivery/waku/node/health_monitor/online_monitor.nim
+@@ -69,11 +69,18 @@ proc networkConnectivityLoop(self: OnlineMonitor): Future[void] {.async.} =
+     await sleepAsync(5.seconds)
+ 
+ proc startOnlineMonitor*(self: OnlineMonitor) =
++  if not self.networkConnLoopHandle.isNil() and not self.networkConnLoopHandle.finished():
++    return
+   self.networkConnLoopHandle = self.networkConnectivityLoop()
+ 
+-proc stopOnlineMonitor*(self: OnlineMonitor) {.async.} =
++proc stopOnlineMonitor*(self: OnlineMonitor) {.async: (raises: []).} =
+   if not self.networkConnLoopHandle.isNil():
+     await self.networkConnLoopHandle.cancelAndWait()
++    self.networkConnLoopHandle = nil
++  if self.online:
++    self.online = false
++    for observer in self.onlineStateObservers:
++      observer(false)
+ 
+ proc setPeerStoreToOnlineMonitor*(self: OnlineMonitor, peerStore: PeerStore) =
+   self.peerStore = peerStore
+diff --git a/logos_delivery/waku/node/peer_manager/peer_manager.nim b/logos_delivery/waku/node/peer_manager/peer_manager.nim
+index d1f7bb24..cd6a24f5 100644
+--- a/logos_delivery/waku/node/peer_manager/peer_manager.nim
++++ b/logos_delivery/waku/node/peer_manager/peer_manager.nim
+@@ -114,6 +114,9 @@ type PeerManager* = ref object
+   colocationLimit*: int
+   started: bool
+   staticRedialLoopHandle: Future[void]
++  logAndMetricsHandle: Future[void]
++  relayConnectivityHandle: Future[void]
++  prunePeerStoreHandle: Future[void]
+   shardedPeerManagement: bool # temp feature flag
+   onConnectionChange*: ConnectionChangeHandler
+   online: bool ## state managed by online_monitor module
+@@ -425,23 +428,23 @@ proc connectPeer*(
+     wireAddr = peer.addrs, peerId = peerId, failedAttempts = failedAttempts
+ 
+   var deadline = sleepAsync(dialTimeout)
++  defer:
++    deadline.cancelSoon()
+   let workfut = pm.switch.connect(peerId, peer.addrs)
+ 
+-  # Can't use catch: with .withTimeout() in this case
+-  let res = catch:
++  var timedOut = false
++  var reasonFailed = ""
++  try:
+     await workfut or deadline
+-
+-  let timedOut = not workfut.finished()
+-  let reasonFailed =
+-    if timedOut:
+-      await workfut.cancelAndWait()
+-      "timed out"
+-    elif res.isErr():
+-      res.error.msg
++    if not workfut.finished():
++      timedOut = true
++      await noCancel workfut.cancelAndWait()
++      reasonFailed = "timed out"
++    elif workfut.failed():
++      reasonFailed = workfut.error.msg
++    elif workfut.cancelled():
++      reasonFailed = "cancelled"
+     else:
+-      if not deadline.finished():
+-        await deadline.cancelAndWait()
+-
+       logos_delivery_peers_dials.inc(labelValues = ["successful"])
+       logos_delivery_node_conns_initiated.inc(labelValues = [dialSourceLabel(source)])
+ 
+@@ -449,6 +452,11 @@ proc connectPeer*(
+       peerStore[ConnectionBook][peerId] = Connected
+ 
+       return true
++  except CancelledError as exc:
++    await noCancel workfut.cancelAndWait()
++    raise exc
++  except CatchableError as exc:
++    reasonFailed = exc.msg
+ 
+   # The free-form reason goes to the trace above: labels must stay bounded.
+   logos_delivery_peers_dials.inc(
+@@ -498,7 +506,14 @@ proc connectToNodes*(
+     else:
+       debug "Couldn't parse node info", error = node.error
+ 
+-  await allFutures(futConns)
++  try:
++    await allFutures(futConns)
++  except CancelledError as exc:
++    for fut in futConns:
++      if not fut.finished():
++        fut.cancelSoon()
++    await noCancel allFutures(futConns)
++    raise exc
+ 
+   # Filtering successful connectedPeers based on futConns
+   let combined = zip(connectedPeers, futConns)
+@@ -900,6 +915,10 @@ proc refreshPeerMetadata(pm: PeerManager, peerId: PeerId) {.async.} =
+     WakuPeerEvent.emit(pm.brokerCtx, peerId, WakuPeerEventKind.EventMetadataUpdated)
+     return
+ 
++  if pm.switch.dialsAborted():
++    asyncSpawn(pm.switch.disconnect(peerId))
++    return
++
+   debug "Disconnecting from peer", peerId = peerId, reason = reason
+   asyncSpawn(pm.switch.disconnect(peerId))
+   pm.switch.peerStore.delete(peerId)
+@@ -969,6 +988,12 @@ proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
+ 
+   case event.kind
+   of PeerEventKind.Joined:
++    if pm.switch.dialsAborted():
++      debug "Disconnecting peer while dials are aborted",
++        peerId = shortLog(peerId), initiator = event.initiator
++      asyncSpawn(pm.switch.disconnect(peerId))
++      return
++
+     direction = if event.initiator: Outbound else: Inbound
+     connectedness = Connected
+     pm.joinedAt[peerId] = Moment.now()
+@@ -995,6 +1020,9 @@ proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
+       # we don't want to await for the callback to finish
+       asyncSpawn pm.onConnectionChange(peerId, Joined)
+   of PeerEventKind.Left:
++    if peerId notin pm.joinedAt:
++      return
++
+     direction = UnknownDirection
+     connectedness = CanConnect
+     pm.joinedAt.del(peerId)
+@@ -1013,6 +1041,12 @@ proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
+       # we don't want to await for the callback to finish
+       asyncSpawn pm.onConnectionChange(peerId, Left)
+   of PeerEventKind.Identified:
++    if pm.switch.dialsAborted():
++      debug "Disconnecting identified peer while dials are aborted",
++        peerId = shortLog(peerId)
++      asyncSpawn(pm.switch.disconnect(peerId))
++      return
++
+     debug "Event identified", peerId = peerId
+ 
+     WakuPeerEvent.emit(pm.brokerCtx, peerId, WakuPeerEventKind.EventIdentified)
+@@ -1038,6 +1072,8 @@ proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
+ 
+ proc logAndMetrics(pm: PeerManager) {.async.} =
+   heartbeat "Scheduling log and metrics run", LogAndMetricsInterval:
++    if not pm.started:
++      break
+     var peerStore = pm.switch.peerStore
+     # log metrics
+     let (inRelayPeers, outRelayPeers) = pm.connectedPeers(WakuRelayCodec)
+@@ -1389,9 +1425,12 @@ proc setShardGetter*(pm: PeerManager, c: GetShards) =
+ 
+ proc start*(pm: PeerManager) =
+   pm.started = true
+-  asyncSpawn pm.relayConnectivityLoop()
+-  asyncSpawn pm.prunePeerStoreLoop()
+-  asyncSpawn pm.logAndMetrics()
++  if pm.relayConnectivityHandle.isNil() or pm.relayConnectivityHandle.finished():
++    pm.relayConnectivityHandle = pm.relayConnectivityLoop()
++  if pm.prunePeerStoreHandle.isNil() or pm.prunePeerStoreHandle.finished():
++    pm.prunePeerStoreHandle = pm.prunePeerStoreLoop()
++  if pm.logAndMetricsHandle.isNil() or pm.logAndMetricsHandle.finished():
++    pm.logAndMetricsHandle = pm.logAndMetrics()
+ 
+ const StaticProtectionTag = "static"
+ 
+@@ -1432,8 +1471,23 @@ proc startStaticPeersRedial*(pm: PeerManager, peers: seq[string]) =
+   if parsed.len > 0:
+     pm.staticRedialLoopHandle = pm.redialStaticPeersLoop(parsed)
+ 
++proc stopStaticPeersRedial*(pm: PeerManager) {.async: (raises: []).} =
++  ## Cancels the static peer redial loop and waits for it to finish.
++  if not pm.staticRedialLoopHandle.isNil():
++    await pm.staticRedialLoopHandle.cancelAndWait()
++    pm.staticRedialLoopHandle = nil
++
+ proc stop*(pm: PeerManager) =
+   pm.started = false
++  if not pm.relayConnectivityHandle.isNil():
++    pm.relayConnectivityHandle.cancelSoon()
++    pm.relayConnectivityHandle = nil
++  if not pm.prunePeerStoreHandle.isNil():
++    pm.prunePeerStoreHandle.cancelSoon()
++    pm.prunePeerStoreHandle = nil
++  if not pm.logAndMetricsHandle.isNil():
++    pm.logAndMetricsHandle.cancelSoon()
++    pm.logAndMetricsHandle = nil
+   pm.clearStaticPeers()
+ 
+ proc new*(
+diff --git a/logos_delivery/waku/node/peer_manager/peer_store/peer_storage.nim b/logos_delivery/waku/node/peer_manager/peer_store/peer_storage.nim
+index 2aa1eaec..313086d4 100644
+--- a/logos_delivery/waku/node/peer_manager/peer_store/peer_storage.nim
++++ b/logos_delivery/waku/node/peer_manager/peer_store/peer_storage.nim
+@@ -23,3 +23,6 @@ method getAll*(
+     db: PeerStorage, onData: DataProc
+ ): PeerStorageResult[void] {.base, gcsafe.} =
+   return err("Unimplemented")
++
++method checkpoint*(db: PeerStorage): PeerStorageResult[void] {.base, gcsafe.} =
++  return ok()
+diff --git a/logos_delivery/waku/node/peer_manager/peer_store/waku_peer_storage.nim b/logos_delivery/waku/node/peer_manager/peer_store/waku_peer_storage.nim
+index 33c02029..a25e89a8 100644
+--- a/logos_delivery/waku/node/peer_manager/peer_store/waku_peer_storage.nim
++++ b/logos_delivery/waku/node/peer_manager/peer_store/waku_peer_storage.nim
+@@ -143,6 +143,29 @@ method getAll*(
+ 
+   return ok()
+ 
++method checkpoint*(db: WakuPeerStorage): PeerStorageResult[void] {.gcsafe.} =
++  ## Flushes WAL pages into the main peer storage file and verifies completion.
++  if db.isNil() or db.database.isNil() or db.database.env.isNil():
++    return ok()
++  var busy: cint = 0
++  var logFrames: cint = -1
++  var checkpointed: cint = -1
++  proc onRow(s: ptr sqlite3_stmt) {.gcsafe, raises: [].} =
++    busy = sqlite3_column_int(s, 0.cint)
++    logFrames = sqlite3_column_int(s, 1.cint)
++    checkpointed = sqlite3_column_int(s, 2.cint)
++
++  let sawRow = db.database.query("PRAGMA wal_checkpoint(PASSIVE);", onRow).valueOr:
++    return err("peer storage WAL checkpoint failed: " & error)
++  if not sawRow:
++    return err("peer storage WAL checkpoint returned no status row")
++  if busy != 0 or (logFrames >= 0 and checkpointed < logFrames):
++    return err(
++      "peer storage WAL checkpoint incomplete: busy=" & $busy & " checkpointed=" &
++        $checkpointed & "/" & $logFrames
++    )
++  return ok()
++
+ proc close*(db: WakuPeerStorage) =
+   ## Closes the database.
+ 
+diff --git a/logos_delivery/waku/node/subscription_manager.nim b/logos_delivery/waku/node/subscription_manager.nim
+index b9664951..8f4772df 100644
+--- a/logos_delivery/waku/node/subscription_manager.nim
++++ b/logos_delivery/waku/node/subscription_manager.nim
+@@ -229,6 +229,8 @@ proc unsubscribeShard*(
+     self.edgeFilterWakeup.fire()
+     if shardEmpty:
+       self.shards.del(shard)
++      if isNil(self.edgeFilterSubLoopFut):
++        self.edgeFilterSubStates.del(shard)
+       if not isNil(self.node.wakuRelay):
+         discard self.node.doRelayUnsubscribe(shard)
+   return ok()
+@@ -282,6 +284,8 @@ proc unsubscribe*(
+     self.edgeFilterWakeup.fire()
+     if shardEmpty:
+       self.shards.del(shard)
++      if isNil(self.edgeFilterSubLoopFut):
++        self.edgeFilterSubStates.del(shard)
+       if not isNil(self.node.wakuRelay):
+         discard self.node.doRelayUnsubscribe(shard)
+     ContentTopicUnsubscribedEvent.emit(self.node.brokerCtx, shard, contentTopic)
+@@ -410,8 +414,11 @@ proc removePeer(self: SubscriptionManager, shard: PubsubTopic, peerId: PeerId) =
+       self.shards.withValue(shard, sub):
+         let ct = toSeq(sub.contentTopics)
+         if ct.len > 0:
+-          proc doUnsubscribe() {.async.} =
+-            discard await self.node.wakuFilterClient.unsubscribe(peer, shard, ct)
++          proc doUnsubscribe() {.async: (raises: []).} =
++            try:
++              discard await self.node.wakuFilterClient.unsubscribe(peer, shard, ct)
++            except CancelledError:
++              discard
+ 
+           asyncSpawn doUnsubscribe()
+ 
+@@ -553,16 +560,21 @@ proc edgeFilterConnectionLoop(self: SubscriptionManager) {.async.} =
+     var alive = initHashSet[PeerId]()
+ 
+     if connected.len > 0:
+-      var pingTasks: seq[(PeerId, Future[FilterSubscribeResult])]
++      var pingTasks:
++        seq[(PeerId, Future[FilterSubscribeResult].Raising([CancelledError]))]
+       for peer in connected.values:
+         pingTasks.add(
+           (peer.peerId, self.node.wakuFilterClient.ping(peer, EdgeFilterPingTimeout))
+         )
+ 
+-      await allFutures(pingTasks.mapIt(it[1]))
++      try:
++        await allFutures(pingTasks.mapIt(it[1]))
++      except CancelledError as exc:
++        await noCancel allFutures(pingTasks.mapIt(it[1].cancelAndWait()))
++        raise exc
+ 
+       for (peerId, task) in pingTasks:
+-        if task.read().isOk():
++        if task.completed() and task.value().isOk():
+           alive.incl(peerId)
+ 
+     var changed = false
+@@ -715,6 +727,8 @@ proc edgeFilterSubLoop(self: SubscriptionManager) {.async.} =
+         allShards.incl(shard)
+     for shard in lastSynced.keys:
+       allShards.incl(shard)
++    for shard in self.edgeFilterSubStates.keys:
++      allShards.incl(shard)
+ 
+     trace "edgeFilterSubLoop: desired state", numShards = newSynced.len
+ 
+@@ -763,7 +777,9 @@ proc edgeFilterSubLoop(self: SubscriptionManager) {.async.} =
+ 
+         if addedTopics.len > 0 or removedTopics.len > 0:
+           for peer in state.peers:
+-            asyncSpawn self.syncFilterDeltas(peer, shard, addedTopics, removedTopics)
++            state.pending.add(
++              self.syncFilterDeltas(peer, shard, addedTopics, removedTopics)
++            )
+ 
+         if shard notin newSynced:
+           shardsToDelete.add(shard)
+@@ -847,12 +863,15 @@ proc startEdgeFilterLoops(self: SubscriptionManager): Result[void, string] =
+ 
+   self.edgeFilterSubLoopFut = self.edgeFilterSubLoop()
+   self.edgeFilterConnectionLoopFut = self.edgeFilterConnectionLoop()
++  if self.shards.len > 0:
++    # A restarted edge must reconcile its kept subscriptions right away.
++    self.edgeFilterWakeup.fire()
+   return ok()
+ 
+-proc stopEdgeFilterLoops(self: SubscriptionManager) {.async: (raises: []).} =
++proc stopEdgeFilterLoops*(self: SubscriptionManager) {.async: (raises: []).} =
+   ## Stop the edge filter orchestration loops and clean up pending futures.
+   if isNil(self.edgeFilterSubLoopFut):
+-    # Not started, or `pauseEdgeFilter` stopped them already.
++    # Not started, or stopped already.
+     return
+ 
+   await self.edgeFilterSubLoopFut.cancelAndWait()
+@@ -862,10 +881,15 @@ proc stopEdgeFilterLoops(self: SubscriptionManager) {.async: (raises: []).} =
+     await self.edgeFilterConnectionLoopFut.cancelAndWait()
+     self.edgeFilterConnectionLoopFut = nil
+ 
+-  for shard, state in self.edgeFilterSubStates:
++  # Snapshot pending futures before awaiting so unsubscribe stays safe.
++  var pending: seq[Future[void]]
++  for state in self.edgeFilterSubStates.mvalues:
+     for fut in state.pending:
+       if not fut.finished:
+-        await fut.cancelAndWait()
++        pending.add(fut)
++    state.pending.setLen(0)
++  if pending.len > 0:
++    await cancelAndWait(pending)
+ 
+   # A stopped edge has no filter peer, so each shard reports UNHEALTHY, as
+   # `WakuRelay.stop` does for the relay. A restart tries the configured filter
+@@ -877,35 +901,39 @@ proc stopEdgeFilterLoops(self: SubscriptionManager) {.async: (raises: []).} =
+     state.staticFilterPeerTries = 0
+     self.updateShardHealth(shard, state)
+ 
+-  await WakuPeerEvent.dropListener(self.node.brokerCtx, self.peerEventListener)
++  let peerEventListener = self.peerEventListener
++  self.peerEventListener.reset()
++  await WakuPeerEvent.dropListener(self.node.brokerCtx, peerEventListener)
+ 
+ proc start*(self: SubscriptionManager): Result[void, string] =
+-  let edgeShardHealthRes = RequestEdgeShardHealth.setProvider(
+-    self.node.brokerCtx,
+-    proc(shard: PubsubTopic): Result[RequestEdgeShardHealth, string] =
+-      self.edgeFilterSubStates.withValue(shard, state):
+-        return ok(RequestEdgeShardHealth(health: state.currentHealth))
+-      return ok(RequestEdgeShardHealth(health: TopicHealth.NOT_SUBSCRIBED)),
+-  )
+-  self.ownsEdgeShardHealthProvider = edgeShardHealthRes.isOk()
+-  if edgeShardHealthRes.isErr():
+-    error "Can't set provider for RequestEdgeShardHealth",
+-      error = edgeShardHealthRes.error
+-
+-  let edgeFilterPeerCountRes = RequestEdgeFilterPeerCount.setProvider(
+-    self.node.brokerCtx,
+-    proc(): Result[RequestEdgeFilterPeerCount, string] =
+-      var minPeers = high(int)
+-      for state in self.edgeFilterSubStates.values:
+-        minPeers = min(minPeers, state.peers.len)
+-      if minPeers == high(int):
+-        minPeers = 0
+-      return ok(RequestEdgeFilterPeerCount(peerCount: minPeers)),
+-  )
+-  self.ownsEdgeFilterPeerCountProvider = edgeFilterPeerCountRes.isOk()
+-  if edgeFilterPeerCountRes.isErr():
+-    error "Can't set provider for RequestEdgeFilterPeerCount",
+-      error = edgeFilterPeerCountRes.error
++  if not self.ownsEdgeShardHealthProvider:
++    let edgeShardHealthRes = RequestEdgeShardHealth.setProvider(
++      self.node.brokerCtx,
++      proc(shard: PubsubTopic): Result[RequestEdgeShardHealth, string] =
++        self.edgeFilterSubStates.withValue(shard, state):
++          return ok(RequestEdgeShardHealth(health: state.currentHealth))
++        return ok(RequestEdgeShardHealth(health: TopicHealth.NOT_SUBSCRIBED)),
++    )
++    self.ownsEdgeShardHealthProvider = edgeShardHealthRes.isOk()
++    if edgeShardHealthRes.isErr():
++      error "Can't set provider for RequestEdgeShardHealth",
++        error = edgeShardHealthRes.error
++
++  if not self.ownsEdgeFilterPeerCountProvider:
++    let edgeFilterPeerCountRes = RequestEdgeFilterPeerCount.setProvider(
++      self.node.brokerCtx,
++      proc(): Result[RequestEdgeFilterPeerCount, string] =
++        var minPeers = high(int)
++        for state in self.edgeFilterSubStates.values:
++          minPeers = min(minPeers, state.peers.len)
++        if minPeers == high(int):
++          minPeers = 0
++        return ok(RequestEdgeFilterPeerCount(peerCount: minPeers)),
++    )
++    self.ownsEdgeFilterPeerCountProvider = edgeFilterPeerCountRes.isOk()
++    if edgeFilterPeerCountRes.isErr():
++      error "Can't set provider for RequestEdgeFilterPeerCount",
++        error = edgeFilterPeerCountRes.error
+ 
+   # Start Edge workers only when we are in Edge mode (relay not mounted)
+   # AND the filter client is mounted (otherwise the loops have nothing
+diff --git a/logos_delivery/waku/node/waku_metrics.nim b/logos_delivery/waku/node/waku_metrics.nim
+index 4d310f60..72bb4a06 100644
+--- a/logos_delivery/waku/node/waku_metrics.nim
++++ b/logos_delivery/waku/node/waku_metrics.nim
+@@ -21,54 +21,49 @@ var metricsLogStarted {.threadvar.}: bool
+   ## The log runs until its thread stops, so a restart of the node on that
+   ## thread does not start a second log.
+ 
+-proc startMetricsLog*() =
+-  if metricsLogStarted:
+-    return
+-  metricsLogStarted = true
+-  var logMetrics: CallbackFunc
+-
++proc startMetricsLogLoop*(): Future[void] {.async: (raises: []).} =
++  ## Periodically logs node and RLN metrics until cancelled.
+   var cumulativeErrors = 0.float64
+   var cumulativeConns = 0.float64
+-
+   let logRlnMetrics = getRlnMetricsLogger()
+ 
+-  logMetrics = CallbackFunc(
+-    proc(udata: pointer) {.gcsafe.} =
+-      # TODO: libp2p_pubsub_peers is not public, so we need to make this either
+-      # public in libp2p or do our own peer counting after all.
+-
+-      # track cumulative values
+-      let freshErrorCount =
+-        parseAndAccumulate(logos_delivery_node_errors, cumulativeErrors)
+-      let freshConnCount =
+-        parseAndAccumulate(logos_delivery_node_conns_initiated, cumulativeConns)
+-
+-      let totalMessages = collectorAsF64(logos_delivery_node_messages)
+-      let storePeers = collectorAsF64(logos_delivery_store_peers)
+-      let pxPeers = collectorAsF64(logos_delivery_px_peers)
+-      let lightpushPeers = collectorAsF64(logos_delivery_lightpush_peers)
+-      let filterPeers = collectorAsF64(logos_delivery_filter_peers)
+-
+-      info "Node metrics",
+-        connectionsInitiated = $freshConnCount,
+-        messages = totalMessages,
+-        storePeers = storePeers,
+-        peerExchangePeers = pxPeers,
+-        lightpushPeers = lightpushPeers,
+-        filterPeers = filterPeers,
+-        errors = $freshErrorCount
+-
+-      # Start protocol specific metrics logging
+-      logRlnMetrics()
+-
+-      discard setTimer(Moment.fromNow(LogInterval), logMetrics)
+-  )
++  while true:
++    try:
++      await sleepAsync(LogInterval)
++    except CancelledError:
++      return
++
++    let freshErrorCount =
++      parseAndAccumulate(logos_delivery_node_errors, cumulativeErrors)
++    let freshConnCount =
++      parseAndAccumulate(logos_delivery_node_conns_initiated, cumulativeConns)
++
++    let totalMessages = collectorAsF64(logos_delivery_node_messages)
++    let storePeers = collectorAsF64(logos_delivery_store_peers)
++    let pxPeers = collectorAsF64(logos_delivery_px_peers)
++    let lightpushPeers = collectorAsF64(logos_delivery_lightpush_peers)
++    let filterPeers = collectorAsF64(logos_delivery_filter_peers)
++
++    info "Node metrics",
++      connectionsInitiated = $freshConnCount,
++      messages = totalMessages,
++      storePeers = storePeers,
++      peerExchangePeers = pxPeers,
++      lightpushPeers = lightpushPeers,
++      filterPeers = filterPeers,
++      errors = $freshErrorCount
++
++    logRlnMetrics()
+ 
+-  discard setTimer(Moment.fromNow(LogInterval), logMetrics)
++proc startMetricsLog*() =
++  if metricsLogStarted:
++    return
++  metricsLogStarted = true
++  asyncSpawn startMetricsLogLoop()
+ 
+ type StartedMetricsServer* = tuple[server: MetricsHttpServerRef, port: Port]
+ 
+-proc startMetricsServer(
++proc startMetricsServer*(
+     serverIp: IpAddress, serverPort: Port
+ ): Future[Result[StartedMetricsServer, string]] {.async.} =
+   proc attempt(
+@@ -88,7 +83,15 @@ proc startMetricsServer(
+     debug "Metrics HTTP server started", serverIp = $serverIp, serverPort = $port
+     return ok((server: server, port: port))
+ 
+-  let started = (await tryWithAutoPort[StartedMetricsServer](serverPort, attempt)).valueOr:
++  proc abandon(started: StartedMetricsServer) {.async: (raises: []).} =
++    try:
++      await noCancel started.server.close()
++    except CatchableError as e:
++      debug "Failed to close abandoned metrics HTTP server", error = e.msg
++
++  let started = (
++    await tryWithAutoPort[StartedMetricsServer](serverPort, attempt, abandon)
++  ).valueOr:
+     return err("metrics HTTP server start failed: " & error)
+   return ok(started)
+ 
+diff --git a/logos_delivery/waku/node/waku_node.nim b/logos_delivery/waku/node/waku_node.nim
+index 108d21ad..1bce8a42 100644
+--- a/logos_delivery/waku/node/waku_node.nim
++++ b/logos_delivery/waku/node/waku_node.nim
+@@ -1,7 +1,7 @@
+ {.push raises: [].}
+ 
+ import
+-  std/[tables, sequtils, os, net, random, sets],
++  std/[importutils, tables, sequtils, os, net, random, sets],
+   chronos,
+   chronicles,
+   metrics,
+@@ -145,6 +145,8 @@ type
+     wakuRendezvousClient*: rendezvous_client.WakuRendezVousClient
+     announcedAddresses*: seq[MultiAddress]
+       ## Copy of peerInfo.addrs. Holds the configured addresses until the first start.
++    configuredListenAddrs: seq[MultiAddress]
++      ## Listen addresses kept before the first start so restarts rebind Port(0).
+     configuredAnnounced: seq[MultiAddress]
+       ## Operator-configured addresses. Input of the base mapper.
+     baseMapper: AddressMapper
+@@ -158,8 +160,20 @@ type
+       ## entry that is not here stands in for a wildcard bind host.
+     enrHost: Opt[IpAddress]
+     enrPort: Opt[Port]
+-      ## What the configuration gives the ENR scalars. None for a wildcard
+-      ## host or a port the kernel picks.
++      ## What the configuration gives the ENR scalars.
++      ## None for a wildcard host or a port the kernel picks.
++    filterPushHandlerRegistered: bool
++      ## True once `start` installed the node's `MessageSeenEvent` filter push handler.
++    providersStarted: bool
++      ## True while `startProvidersAndListeners` providers are registered.
++    transportActive: bool
++      ## True while `start` has transport resources up so `stopTransport` runs once.
++    rlnStartupHookRan*: bool
++      ## True once `rlnPlugin.onNodeStarted` ran for this node instance.
++    rlnValidatorRegistered*: bool
++      ## True once the single dynamic RLN relay validator is registered.
++    rlnSpamHandler*: Opt[SpamHandler]
++      ## Active spam handler read by the RLN relay validator.
+     enrLearnedEndpoint*: Opt[DiscoveryEndpoint]
+       ## The endpoint discv5 last learned from its peers. Only a discv5 write
+       ## sets it: the record's own host is not evidence of anything, and
+@@ -213,6 +227,8 @@ type
+       ## stopped on node teardown.
+     ports*: BoundPorts
+     relayReconnectFut*: Future[void]
++    bootstrapConnectFut*: Future[void]
++      ## The background dial of configured bootstrap and static nodes, or `nil`.
+     storeNodesConnectFut*: Future[void]
+       ## The background dial of the configured store nodes, or `nil`.
+ 
+@@ -1127,6 +1143,10 @@ proc mountRendezvous*(
+     error "Failed to mount wakuRendezvous", error = getCurrentExceptionMsg()
+ 
+ proc startProvidersAndListeners*(node: WakuNode) =
++  if node.providersStarted:
++    return
++  node.providersStarted = true
++
+   RequestRelayShard.setProvider(
+     node.brokerCtx,
+     proc(
+@@ -1201,6 +1221,8 @@ proc startProvidersAndListeners*(node: WakuNode) =
+     ServicePeersRequest.setProvider(
+       node.brokerCtx,
+       proc(serviceId: string): Future[Result[ServicePeersRequest, string]] {.async.} =
++        if not node.started:
++          return err("node is not started")
+         let peers = (await node.wakuKademlia.lookupServicePeers(serviceId)).valueOr:
+           return err("failed call to lookupServicePeers: " & error)
+         return ok(ServicePeersRequest(serviceId: serviceId, peers: peers)),
+@@ -1208,11 +1230,16 @@ proc startProvidersAndListeners*(node: WakuNode) =
+       error "Can't set provider for ServicePeersRequest", error = error
+ 
+ proc stopProvidersAndListeners*(node: WakuNode) =
++  if not node.providersStarted:
++    return
++  node.providersStarted = false
+   RequestRelayShard.clearProvider(node.brokerCtx)
+   RequestContentTopicsHealth.clearProvider(node.brokerCtx)
+   RequestShardTopicsHealth.clearProvider(node.brokerCtx)
+   ServicePeersRequest.clearProvider(node.brokerCtx)
+ 
++proc stopTransport*(node: WakuNode) {.async.}
++
+ proc start*(node: WakuNode) {.async.} =
+   ## Starts a created Waku Node and
+   ## all its mounted protocols.
+@@ -1220,29 +1247,49 @@ proc start*(node: WakuNode) {.async.} =
+   logos_delivery_version.set(1, labelValues = [git_version])
+   info "Starting Waku node", version = git_version
+ 
++  node.transportActive = true
++  var startComplete = false
++  defer:
++    if not startComplete:
++      # TODO: workaround nim-libp2p Switch.start skips cleanup on CancelledError.
++      await noCancel node.stopTransport()
++
++  node.switch.resumeDials()
++
+   if not node.wakuStoreResume.isNil():
+     await node.wakuStoreResume.start()
+ 
+   if not node.wakuRendezvousClient.isNil():
+     await node.wakuRendezvousClient.start()
+ 
+-  node.switch.resumeDials()
++  if not node.wakuArchive.isNil():
++    node.wakuArchive.start()
+ 
+   ## The AddressManager drops its mappers on stop. Add ours before the services do.
+   node.switch.addressManager.removeMapper(node.baseMapper)
+   node.switch.addressManager.addMapper(node.baseMapper, AddrSource.Listen)
+ 
++  ## Switch.start overwrites port-0 listenAddrs, so restore them to avoid EADDRINUSE.
++  if node.configuredListenAddrs.len == 0:
++    node.configuredListenAddrs = node.switch.peerInfo.listenAddrs
++  else:
++    node.switch.peerInfo.listenAddrs = node.configuredListenAddrs
++
+   ## Binds the transports, resolves peerInfo.addrs, then starts the protocols.
+   ## NOTE: This will dispatch gossipsub start to the WakuRelay.start method override
++  let switchStartFut = node.switch.start()
+   try:
+-    await node.switch.start()
+-  except CatchableError as exc:
+-    ## `started` stays false, so no `stop` follows: stop the loops started above.
+-    if not node.wakuStoreResume.isNil():
+-      await node.wakuStoreResume.stopWait()
+-    if not node.wakuRendezvousClient.isNil():
+-      await node.wakuRendezvousClient.stopWait()
++    await switchStartFut.join()
++  except CancelledError as exc:
++    # TODO: workaround nim-libp2p Switch.start orphans startFuts on CancelledError.
++    # Shield switch.start via join(), let it settle, then defer calls stopTransport.
++    node.switch.abortDials()
++    await noCancel switchStartFut.join()
+     raise exc
++  if switchStartFut.failed():
++    raise switchStartFut.error()
++  if switchStartFut.cancelled():
++    raise newException(CancelledError, "switch start cancelled")
+ 
+   ## Copy again: the observer skips an unchanged restart.
+   node.copyCommittedAddresses()
+@@ -1259,32 +1306,52 @@ proc start*(node: WakuNode) {.async.} =
+   node.started = true
+ 
+   for discovery in node.discoveries:
+-    (await discovery.startDiscovery()).isOkOr:
++    (await discovery.startDiscoveryCancellable()).isOkOr:
+       error "failed to start discovery backend", error = error
+ 
+-  if not node.wakuFilterClient.isNil():
++  if not node.wakuFilterClient.isNil() and not node.filterPushHandlerRegistered:
+     node.wakuFilterClient.registerPushHandler(
+       proc(pubsubTopic: PubsubTopic, msg: WakuMessage) {.async, gcsafe.} =
+         MessageSeenEvent.emit(node.brokerCtx, pubsubTopic, msg)
+     )
++    node.filterPushHandlerRegistered = true
+ 
+   node.startProvidersAndListeners()
+ 
+   node.subscriptionManager.start().isOkOr:
+     error "failed to start subscription manager", error = error
+ 
++  if node.rlnPlugin.isSome() and not node.rlnPlugin.get().resume.isNil():
++    node.rlnPlugin.get().resume()
++
++  startComplete = true
+   info "Node started successfully"
+ 
+-proc stop*(node: WakuNode) {.async.} =
+-  ## By stopping the switch we are stopping all the underlying mounted protocols
++proc stopTransportInternal(node: WakuNode) {.async.} =
++  ## Stops network I/O, discovery, background loops, and RLN RPC.
++  ## Keeps `node.started` untouched so `stop()` can clear it only after full teardown.
++  if not node.transportActive:
++    return
++
++  ## Refuse new dials first so loops stopping below do not start fresh dials.
++  node.switch.abortDials()
+ 
+   # Cancel the background relay reconnection (may still be in its backoff wait).
+   if not node.relayReconnectFut.isNil():
+     await node.relayReconnectFut.cancelAndWait()
++    node.relayReconnectFut = nil
++
++  # Cancel the background dial of configured bootstrap and static nodes.
++  if not node.bootstrapConnectFut.isNil():
++    await node.bootstrapConnectFut.cancelAndWait()
++    node.bootstrapConnectFut = nil
+ 
+   # Cancel the background dial of the configured store nodes.
+   if not node.storeNodesConnectFut.isNil():
+     await node.storeNodesConnectFut.cancelAndWait()
++    node.storeNodesConnectFut = nil
++
++  await node.peerManager.stopStaticPeersRedial()
+ 
+   # Cancel a mix node name lookup that is still pending.
+   if not node.mixNodeResolution.isNil():
+@@ -1292,44 +1359,81 @@ proc stop*(node: WakuNode) {.async.} =
+ 
+   await node.stopRecordAdvertising()
+ 
+-  await node.subscriptionManager.stop()
++  await node.subscriptionManager.stopEdgeFilterLoops()
+ 
+-  node.stopProvidersAndListeners()
++  # TODO: workaround nim-libp2p Switch.stop stops services before ms and conns last.
++  # Stopping addressManager stops forgetObserver from running NAT mapping.
++  # Closing conns first unblocks stalled Kademlia RPCs and avoids 5 s Mix drains.
++  # Stopping wakuMix first prevents ExitLayer from racing HPService unmount.
++  node.switch.addressManager.stop()
++  await node.switch.connManager.stop()
+ 
+   for discovery in node.discoveries:
+     (await discovery.stopDiscovery()).isOkOr:
+       error "failed to stop discovery backend", error = error
+ 
+-  ## Protocols stop before the connections close, and one that waits for a dial
+-  ## to a stalled peer would hold the whole switch stop.
+-  node.switch.abortDials()
++  if node.rlnPlugin.isSome() and not node.rlnPlugin.get().pause.isNil():
++    await node.rlnPlugin.get().pause()
++
++  if not node.wakuMix.isNil() and node.wakuMix.started:
++    await node.wakuMix.stop()
++
++  await node.switch.waitAbortedDials()
+ 
+   ## NOTE: This will dispatch gossipsub stop to the WakuRelay.stop method override
+   await node.switch.stop()
++  # TODO: workaround nim-libp2p Switch.stop leaves finished futures in acceptFuts.
++  privateAccess(Switch)
++  node.switch.acceptFuts.setLen(0)
+ 
+   node.peerManager.stop()
+ 
+-  if node.rlnPlugin.isSome() and not node.rlnPlugin.get().stop.isNil():
+-    await node.rlnPlugin.get().stop()
+-
+-  if not node.wakuArchive.isNil():
+-    await node.wakuArchive.stopWait()
+-
+-  if not node.wakuStoreResume.isNil():
+-    await node.wakuStoreResume.stopWait()
+-
+   if not node.wakuPeerExchangeClient.isNil() and
+       not node.wakuPeerExchangeClient.pxLoopHandle.isNil():
+     await node.wakuPeerExchangeClient.pxLoopHandle.cancelAndWait()
++    node.wakuPeerExchangeClient.pxLoopHandle = nil
+ 
+   if not node.wakuRendezvousClient.isNil():
+     await node.wakuRendezvousClient.stopWait()
+ 
+-  node.started = false
++  if not node.wakuStoreResume.isNil():
++    await node.wakuStoreResume.stopLoop()
++
++  if not node.wakuArchive.isNil():
++    await node.wakuArchive.stopWait()
++
++  node.transportActive = false
+   node.baseAnnounced = Opt.none(seq[MultiAddress])
+   node.explicitAnnounced = @[]
+   node.enrLearnedEndpoint = Opt.none(DiscoveryEndpoint)
+ 
++proc stopTransport*(node: WakuNode) {.async.} =
++  ## Stops network I/O, discovery, background loops, and RLN RPC.
++  ## Keeps broker providers, subscriptions, and RLN credentials for restart.
++  await node.stopTransportInternal()
++  node.started = false
++
++proc stop*(node: WakuNode) {.async.} =
++  ## Stops the node, tears down providers and subscriptions, and frees RLN.
++  await node.stopTransportInternal()
++  await node.subscriptionManager.stop()
++  node.stopProvidersAndListeners()
++
++  if not node.wakuArchive.isNil():
++    await node.wakuArchive.stopWait()
++
++  if not node.wakuStoreResume.isNil():
++    await node.wakuStoreResume.stopWait()
++
++  if node.rlnPlugin.isSome():
++    let plugin = node.rlnPlugin.get()
++    node.rlnPlugin = Opt.none(RlnPlugin)
++    node.rlnStartupHookRan = false
++    if not plugin.stop.isNil():
++      await plugin.stop()
++
++  node.started = false
++
+ proc isReady*(node: WakuNode): Future[bool] {.async: (raises: [CancelledError]).} =
+   let plugin = node.rlnPlugin.valueOr:
+     return true
+diff --git a/logos_delivery/waku/node/waku_node/filter.nim b/logos_delivery/waku/node/waku_node/filter.nim
+index 173fec49..b7adcbc2 100644
+--- a/logos_delivery/waku/node/waku_node/filter.nim
++++ b/logos_delivery/waku/node/waku_node/filter.nim
+@@ -102,7 +102,7 @@ proc filterSubscribe*(
+     pubsubTopic: Opt[PubsubTopic],
+     contentTopics: ContentTopic | seq[ContentTopic],
+     peer: RemotePeerInfo | string,
+-): Future[FilterSubscribeResult] {.async: (raises: []).} =
++): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
+   ## Registers for messages that match a specific filter. Triggers the handler whenever a message is received.
+   if node.wakuFilterClient.isNil():
+     debug "Cannot register filter subscription to topic",
+@@ -178,6 +178,9 @@ proc filterSubscribe*(
+ 
+         # Purpose is to update Waku Metadata
+         ShardSubscribedEvent.emit(node.brokerCtx, ShardSubscribedEvent(topic: $pubsub))
++    except CancelledError as exc:
++      await noCancel allFutures(futures.mapIt(it.cancelAndWait()))
++      raise exc
+     except CatchableError:
+       let errMsg = "exception in filterSubscribe: " & getCurrentExceptionMsg()
+       debug "Exception in filterSubscribe", error = getCurrentExceptionMsg()
+@@ -193,7 +196,7 @@ proc filterUnsubscribe*(
+     pubsubTopic: Opt[PubsubTopic],
+     contentTopics: ContentTopic | seq[ContentTopic],
+     peer: RemotePeerInfo | string,
+-): Future[FilterSubscribeResult] {.async: (raises: []).} =
++): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
+   ## Unsubscribe from a content filter V2".
+ 
+   let remotePeer = parsePeerInfo(peer).valueOr:
+@@ -263,6 +266,9 @@ proc filterUnsubscribe*(
+         ShardUnsubscribedEvent.emit(
+           node.brokerCtx, ShardUnsubscribedEvent(topic: $pubsub)
+         )
++    except CancelledError as exc:
++      await noCancel allFutures(futures.mapIt(it.cancelAndWait()))
++      raise exc
+     except CatchableError:
+       let errMsg = "exception in filterUnsubscribe: " & getCurrentExceptionMsg()
+       debug "Exception in filterUnsubscribe", error = getCurrentExceptionMsg()
+@@ -275,7 +281,7 @@ proc filterUnsubscribe*(
+ 
+ proc filterUnsubscribeAll*(
+     node: WakuNode, peer: RemotePeerInfo | string
+-): Future[FilterSubscribeResult] {.async: (raises: []).} =
++): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
+   ## Unsubscribe from a content filter V2".
+ 
+   let remotePeer = parsePeerInfo(peer).valueOr:
+diff --git a/logos_delivery/waku/node/waku_node/peer_exchange.nim b/logos_delivery/waku/node/waku_node/peer_exchange.nim
+index 1b293879..b5f59ff8 100644
+--- a/logos_delivery/waku/node/waku_node/peer_exchange.nim
++++ b/logos_delivery/waku/node/waku_node/peer_exchange.nim
+@@ -57,7 +57,7 @@ proc mountPeerExchangeClient*(node: WakuNode) {.async: (raises: []).} =
+ 
+ proc fetchPeerExchangePeers*(
+     node: Wakunode, amount = DefaultPXNumPeersReq
+-): Future[Result[int, PeerExchangeResponseStatus]] {.async: (raises: []).} =
++): Future[Result[int, PeerExchangeResponseStatus]] {.async: (raises: [CancelledError]).} =
+   if node.wakuPeerExchangeClient.isNil():
+     debug "Could not get peers from px, waku peer-exchange-client is nil"
+     return err(
+diff --git a/logos_delivery/waku/node/waku_node/ping.nim b/logos_delivery/waku/node/waku_node/ping.nim
+index be1d634a..a94c3b55 100644
+--- a/logos_delivery/waku/node/waku_node/ping.nim
++++ b/logos_delivery/waku/node/waku_node/ping.nim
+@@ -42,18 +42,24 @@ proc pingPeer(node: WakuNode, peerId: PeerId): Future[Result[void, string]] {.as
+     let stream = (await node.peerManager.dialPeer(peerId, PingCodec)).valueOr:
+       debug "pingPeer: failed dialing peer", peerId = peerId
+       return err("pingPeer failed dialing peer peerId: " & $peerId)
++    var pingOk = false
+     defer:
+-      # Always close the stream
+-      try:
+-        await stream.close()
+-      except CatchableError as e:
+-        debug "Error closing ping connection", peerId = peerId, error = e.msg
++      if pingOk:
++        try:
++          await stream.close()
++        except CatchableError as e:
++          debug "Error closing ping connection", peerId = peerId, error = e.msg
++      else:
++        await noCancel stream.reset()
+ 
+     # Perform ping
+     let pingDuration = await node.libp2pPing.ping(stream)
++    pingOk = true
+ 
+     trace "Ping successful", peerId = peerId, duration = pingDuration
+     return ok()
++  except CancelledError as exc:
++    raise exc
+   except CatchableError as e:
+     debug "pingPeer: exception raised pinging peer", peerId = peerId, error = e.msg
+     return err("pingPeer: exception raised pinging peer: " & e.msg)
+@@ -66,12 +72,20 @@ proc parallelPings*(node: WakuNode, peerIds: seq[PeerId]): Future[int] {.async.}
+   var pingFuts: seq[Future[Result[void, string]]]
+ 
+   # Create ping futures for each peer
+-  for i, peerId in peerIds:
++  for peerId in peerIds:
+     let fut = pingPeer(node, peerId)
+     pingFuts.add(fut)
+ 
+-  # Wait for all pings to complete
+-  discard await allFutures(pingFuts).withTimeout(5.seconds)
++  # Wait for all pings to complete and cancel any stragglers on timeout or cancel.
++  try:
++    discard await allFutures(pingFuts).withTimeout(5.seconds)
++  finally:
++    var pending: seq[Future[void]]
++    for fut in pingFuts:
++      if not fut.finished():
++        pending.add(fut.cancelAndWait())
++    if pending.len > 0:
++      await noCancel allFutures(pending)
+ 
+   var successCount = 0
+   for fut in pingFuts:
+diff --git a/logos_delivery/waku/node/waku_node/relay.nim b/logos_delivery/waku/node/waku_node/relay.nim
+index ab78cab5..1e5c87fc 100644
+--- a/logos_delivery/waku/node/waku_node/relay.nim
++++ b/logos_delivery/waku/node/waku_node/relay.nim
+@@ -220,10 +220,7 @@ proc mountRelay*(
+   ## Waku RLN Relay
+ 
+ proc registerRlnValidator(
+-    node: WakuNode,
+-    plugin: RlnPlugin,
+-    commonConf: RlnCommonConf,
+-    spamHandler = Opt.none(SpamHandler),
++    node: WakuNode, plugin: RlnPlugin, commonConf: RlnCommonConf
+ ) =
+   ## Registers the backend-agnostic RLN message validator. Verdicts come from
+   ## the mounted backend's `validateProof`; the validator never names a backend.
+@@ -244,14 +241,24 @@ proc registerRlnValidator(
+     info "RLN backend has no proof validation; RLN validator not set"
+     return
+ 
++  if node.rlnValidatorRegistered:
++    return
++  node.rlnValidatorRegistered = true
++
+   proc validator(
+       topic: string, message: WakuMessage
+   ): Future[pubsub.ValidationResult] {.async.} =
+     trace "RLN topic validator is called"
++    let currentPlugin = node.rlnPlugin.valueOr:
++      return pubsub.ValidationResult.Ignore
++    let currentValidateProof = currentPlugin.validateProof
++    if currentValidateProof.isNil():
++      return pubsub.ValidationResult.Accept
++
+     logos_delivery_rln_messages_total.inc()
+ 
+     logos_delivery_rln_proof_verification_duration_seconds.nanosecondTime:
+-      let validation = await validateProof(message)
++      let validation = await currentValidateProof(message)
+ 
+     let res = validation.valueOr:
+       # no verdict from the backend — don't score the peer down for our own failure
+@@ -278,8 +285,8 @@ proc registerRlnValidator(
+     of ProofVerdict.RateLimitViolation:
+       trace "Rate limit violation found, discarding", proof = proof
+       logos_delivery_rln_spam_messages_total.inc()
+-      if spamHandler.isSome():
+-        let handler = spamHandler.get()
++      if node.rlnSpamHandler.isSome():
++        let handler = node.rlnSpamHandler.get()
+         handler(message)
+       return pubsub.ValidationResult.Reject
+ 
+@@ -295,4 +302,5 @@ proc mountRln*(
+   ## Mounts an RLN backend on `node`: records its plugin and registers the
+   ## RLN relay validator.
+   node.rlnPlugin = Opt.some(plugin)
+-  node.registerRlnValidator(plugin, commonConf, spamHandler)
++  node.rlnSpamHandler = spamHandler
++  node.registerRlnValidator(plugin, commonConf)
+diff --git a/logos_delivery/waku/persistency/backend_comm.nim b/logos_delivery/waku/persistency/backend_comm.nim
+index 2d3d525a..a746bd5d 100644
+--- a/logos_delivery/waku/persistency/backend_comm.nim
++++ b/logos_delivery/waku/persistency/backend_comm.nim
+@@ -134,6 +134,8 @@ proc mtUnmarshalValue*(
+ EventBroker(mt):
+   type PersistEvent* = object
+     ops*: seq[TxOp]
++    flushSeq*: uint64
++    expectedWrites*: uint64
+ 
+ RequestBroker(mt):
+   type KvGet* = object
+diff --git a/logos_delivery/waku/persistency/backend_sqlite.nim b/logos_delivery/waku/persistency/backend_sqlite.nim
+index 80920b8d..b63a9ff1 100644
+--- a/logos_delivery/waku/persistency/backend_sqlite.nim
++++ b/logos_delivery/waku/persistency/backend_sqlite.nim
+@@ -166,6 +166,8 @@ proc applyOne(b: KvBackend, op: TxOp): Result[void, PersistencyError] =
+   return ok()
+ 
+ proc execSql(b: KvBackend, sql: string): Result[void, PersistencyError] =
++  if b.isNil() or b.db.isNil():
++    return err(toErr("database is closed"))
+   let r = b.db.query(sql, NoopRowHandler)
+   if r.isErr:
+     return err(toErr(sql & ": " & r.error))
+@@ -189,6 +191,32 @@ proc applyOps*(b: KvBackend, ops: openArray[TxOp]): Result[void, PersistencyErro
+   ?b.execSql("COMMIT;")
+   return ok()
+ 
++proc checkpoint*(b: KvBackend): Result[void, PersistencyError] =
++  ## Flushes WAL pages into the main database file and verifies completion.
++  if b.isNil() or b.db.isNil():
++    return err(toErr("database is closed"))
++  var busy: cint = 0
++  var logFrames: cint = -1
++  var checkpointed: cint = -1
++  var sawRow = false
++  proc onRow(rs: ptr sqlite3_stmt) {.gcsafe, raises: [].} =
++    busy = sqlite3_column_int(rs, 0.cint)
++    logFrames = sqlite3_column_int(rs, 1.cint)
++    checkpointed = sqlite3_column_int(rs, 2.cint)
++    sawRow = true
++
++  ?b.db.runRead("PRAGMA wal_checkpoint(PASSIVE);", [], onRow)
++  if not sawRow:
++    return err(toErr("WAL checkpoint returned no status row"))
++  if busy != 0 or (logFrames >= 0 and checkpointed < logFrames):
++    return err(
++      toErr(
++        "WAL checkpoint incomplete: busy=" & $busy & " checkpointed=" & $checkpointed &
++          "/" & $logFrames
++      )
++    )
++  return ok()
++
+ proc getOne*(
+     b: KvBackend, category: string, key: Key
+ ): Result[Opt[seq[byte]], PersistencyError] =
+diff --git a/logos_delivery/waku/persistency/backend_thread.nim b/logos_delivery/waku/persistency/backend_thread.nim
+index 6be617f6..295bd458 100644
+--- a/logos_delivery/waku/persistency/backend_thread.nim
++++ b/logos_delivery/waku/persistency/backend_thread.nim
+@@ -47,6 +47,12 @@ type
+       ## its fd leaves the selector of the worker. Nil once closed.
+     stopLock: Lock ## Keeps `fireSync` and `close` of `stopSignal` apart.
+     readyFlag: Atomic[int] ## values from ReadyState
++    flushedSeq*: Atomic[uint64]
++      ## Highest `PersistEvent.flushSeq` committed and WAL-checkpointed by the worker.
++    flushFailedSeq*: Atomic[uint64]
++      ## Highest `PersistEvent.flushSeq` whose write or WAL checkpoint failed.
++    flushWriteFailed*: Atomic[bool]
++      ## True once any fire-and-forget `PersistEvent.applyOps` failed on this job.
+     errBuf: array[256, char] ## last error message, NUL-terminated
+ 
+   StorageThread = Thread[ptr StorageThreadArg]
+@@ -93,7 +99,10 @@ template unwrapErr(r: untyped): string =
+     let pe: PersistencyError = r.error()
+     encode(pe)
+ 
+-proc registerProviders(backend: KvBackend, ctx: BrokerContext): Result[void, string] =
++proc registerProviders(
++    backend: KvBackend, arg: ptr StorageThreadArg
++): Result[void, string] =
++  let ctx = arg.ctx
+   ## Wires the 6 RequestBroker providers + the PersistEvent listener.
+   ## All closures capture `backend` by reference (it lives for the entire
+   ## thread lifetime).
+@@ -149,14 +158,34 @@ proc registerProviders(backend: KvBackend, ctx: BrokerContext): Result[void, str
+       return err(unwrapErr(r))
+     return ok(KvPut(replaced: existed.get()))
+ 
+-  # PersistEvent listener — fire-and-forget; we log on backend failure
+-  # because the caller has no return channel.
++  # PersistEvent listener: log on failure and keep flush failing on dropped writes.
++  var hasWriteError = false
++  var receivedWrites: uint64 = 0
+   proc onPersist(ev: PersistEvent): Future[void] {.async: (raises: []).} =
+-    let r = backend.applyOps(ev.ops)
+-    if r.isErr:
+-      let pe: PersistencyError = r.error()
+-      error "PersistEvent applyOps failed",
+-        error = pe.msg, kind = $pe.kind, opCount = ev.ops.len
++    if ev.ops.len > 0:
++      receivedWrites.inc()
++      let r = backend.applyOps(ev.ops)
++      if r.isErr:
++        let pe: PersistencyError = r.error()
++        hasWriteError = true
++        error "PersistEvent applyOps failed",
++          error = pe.msg, kind = $pe.kind, opCount = ev.ops.len
++    if ev.flushSeq != 0:
++      if ev.expectedWrites > receivedWrites:
++        hasWriteError = true
++        error "PersistEvent dropped before flush",
++          expected = ev.expectedWrites, received = receivedWrites
++      let ck = backend.checkpoint()
++      if ck.isErr:
++        let pe: PersistencyError = ck.error()
++        warn "PersistEvent checkpoint failed", error = pe.msg, kind = $pe.kind
++      if hasWriteError or ck.isErr:
++        if hasWriteError:
++          arg.flushWriteFailed.store(true, moRelease)
++        if ev.flushSeq > arg.flushFailedSeq.load(moAcquire):
++          arg.flushFailedSeq.store(ev.flushSeq, moRelease)
++      elif ev.flushSeq > arg.flushedSeq.load(moAcquire):
++        arg.flushedSeq.store(ev.flushSeq, moRelease)
+ 
+   KvGet.setProvider(ctx, onGet).isOkOr:
+     return err("KvGet.setProvider: " & error)
+@@ -187,15 +216,6 @@ proc registerProviders(backend: KvBackend, ctx: BrokerContext): Result[void, str
+ 
+   return ok()
+ 
+-proc clearProviders(ctx: BrokerContext) {.async.} =
+-  KvGet.clearProvider(ctx)
+-  KvExists.clearProvider(ctx)
+-  KvScan.clearProvider(ctx)
+-  KvCount.clearProvider(ctx)
+-  KvDelete.clearProvider(ctx)
+-  KvPut.clearProvider(ctx)
+-  await PersistEvent.dropAllListeners(ctx)
+-
+ # ── thread proc ─────────────────────────────────────────────────────────
+ 
+ proc releaseThreadDispatcher() =
+@@ -221,8 +241,19 @@ proc storageThreadMain(arg: ptr StorageThreadArg) {.thread.} =
+   ## arg.errBuf + readyFlag=ReadyState.Error; the spawning thread checks both.
+ 
+   setThreadBrokerContext(arg.ctx)
++  var backend: KvBackend = nil
++  var persistListening = false
+   defer:
++    # Shut down PersistEvent while backend and dispatcher are live.
++    # teardownBrokerThread then retires and frees all Kv* broker rings/slabs.
++    if persistListening:
++      try:
++        waitFor PersistEvent.shutdown(arg.ctx)
++      except CatchableError as e:
++        error "PersistEvent shutdown failed", error = e.msg
+     releaseThreadDispatcher()
++    if not backend.isNil():
++      backend.close()
+ 
+   let path = $arg.dbPath
+ 
+@@ -235,19 +266,18 @@ proc storageThreadMain(arg: ptr StorageThreadArg) {.thread.} =
+   if backendRes.isErr:
+     arg.recordErr("openBackend: " & backendRes.error.msg)
+     return
+-  let backend = backendRes.get()
++  backend = backendRes.get()
+ 
+   let regRes =
+     try:
+-      registerProviders(backend, arg.ctx)
++      registerProviders(backend, arg)
+     except CatchableError as e:
+-      backend.close()
+       arg.recordErr("registerProviders raised: " & e.msg)
+       return
+   if regRes.isErr:
+-    backend.close()
+     arg.recordErr(regRes.error)
+     return
++  persistListening = true
+ 
+   arg.readyFlag.store(int(ReadyState.Ready), moRelease)
+ 
+@@ -265,9 +295,6 @@ proc storageThreadMain(arg: ptr StorageThreadArg) {.thread.} =
+       error "Failed to close the stop signal of the storage thread", err = error
+     arg.stopSignal = nil
+ 
+-  waitFor clearProviders(arg.ctx)
+-  backend.close()
+-
+ # ── lifecycle ───────────────────────────────────────────────────────────
+ 
+ type JobRuntime* = ref object
+diff --git a/logos_delivery/waku/persistency/persistency.nim b/logos_delivery/waku/persistency/persistency.nim
+index 437919e9..a1c98a4a 100644
+--- a/logos_delivery/waku/persistency/persistency.nim
++++ b/logos_delivery/waku/persistency/persistency.nim
+@@ -41,7 +41,7 @@
+ 
+ {.push raises: [].}
+ 
+-import std/[os, sequtils, tables]
++import std/[atomics, os, sequtils, strutils, tables]
+ import chronos, chronicles, results
+ import brokers/[event_broker, request_broker, broker_context]
+ import ./[types, keys, payload, backend_comm, backend_thread]
+@@ -69,6 +69,9 @@ type
+     context*: BrokerContext
+     runtime: JobRuntime ## internal — managed by openJob/closeJob
+     running*: bool
++    nextFlushSeq: uint64
++    emittedWrites: uint64
++    flushLock: AsyncLock
+ 
+   Persistency* = ref object
+     ## Per-root coordinator. One Persistency instance manages a directory
+@@ -168,7 +171,8 @@ proc openJob*(p: Persistency, jobId: string): Result[Job, PersistencyError] =
+ 
+   let ctx = NewBrokerContext()
+   let rt = ?startStorageThread(ctx, dbPathFor(p, jobId))
+-  let job = Job(id: jobId, context: ctx, runtime: rt, running: true)
++  let job =
++    Job(id: jobId, context: ctx, runtime: rt, running: true, flushLock: newAsyncLock())
+   p.jobs[jobId] = job
+   return ok(job)
+ 
+@@ -228,6 +232,8 @@ proc hasJob*(p: Persistency, jobId: string): bool {.inline.} =
+ proc persist*(t: Job, ops: seq[TxOp]): Future[void] {.async.} =
+   ## Emit a batched persist event. The handler treats >1 ops as a single
+   ## BEGIN IMMEDIATE/COMMIT transaction (see backend_sqlite.applyOps).
++  if ops.len > 0:
++    t.emittedWrites.inc()
+   PersistEvent.emit(t.context, PersistEvent(ops: ops))
+ 
+ proc persist*(t: Job, op: TxOp): Future[void] {.async.} =
+@@ -371,6 +377,72 @@ proc putAcked*(
+     return err(liftErr(error))
+   return ok(r.replaced)
+ 
++proc flush*(t: Job): Future[Result[void, PersistencyError]] {.async.} =
++  ## Waits until every prior PersistEvent on this job commits and checkpoints WAL.
++  if t.isNil() or not t.running or t.runtime.isNil() or t.runtime.arg.isNil():
++    return ok()
++  await t.flushLock.acquire()
++  defer:
++    t.flushLock.release2()
++  if not t.running or t.runtime.isNil() or t.runtime.arg.isNil():
++    return err(persistencyErr(peClosed, "job is closed"))
++  t.nextFlushSeq.inc()
++  let targetSeq = t.nextFlushSeq
++  let expectedWrites = t.emittedWrites
++  let sentinel = PersistEvent(flushSeq: targetSeq, expectedWrites: expectedWrites)
++  PersistEvent.emit(t.context, sentinel)
++  let deadline = Moment.now() + chronos.seconds(5)
++  var nextEmit = Moment.now() + chronos.milliseconds(200)
++  while true:
++    if not t.running or t.runtime.isNil() or t.runtime.arg.isNil():
++      return err(persistencyErr(peClosed, "job is closed"))
++    if t.runtime.arg.flushedSeq.load(moAcquire) >= targetSeq:
++      return ok()
++    if t.runtime.arg.flushFailedSeq.load(moAcquire) >= targetSeq:
++      if t.runtime.arg.flushWriteFailed.load(moAcquire):
++        return err(persistencyErr(peBackend, "queued persistence write failed"))
++      return err(persistencyErr(peBackend, "WAL checkpoint failed"))
++    let now = Moment.now()
++    if now >= deadline:
++      return err(persistencyErr(peTimeout, "flush timed out"))
++    if now >= nextEmit:
++      # Re-emit in case a momentary MT ring burst dropped the flush sentinel.
++      PersistEvent.emit(t.context, sentinel)
++      nextEmit = now + chronos.milliseconds(200)
++    await sleepAsync(chronos.milliseconds(1))
++
++proc flush*(p: Persistency): Future[Result[void, PersistencyError]] {.async.} =
++  ## Flushes every currently open job in parallel so no SQLite writes stay queued.
++  if p.isNil():
++    return ok()
++  let openJobs = toSeq(p.jobs.values)
++  if openJobs.len == 0:
++    return ok()
++  var futs = newSeqOfCap[Future[Result[void, PersistencyError]]](openJobs.len)
++  for j in openJobs:
++    futs.add(j.flush())
++  try:
++    await allFutures(futs)
++  except CancelledError as exc:
++    for fut in futs:
++      if not fut.finished():
++        fut.cancelSoon()
++    await noCancel allFutures(futs)
++    raise exc
++  var errors: seq[string]
++  for i, fut in futs:
++    if fut.failed():
++      errors.add(openJobs[i].id & ": " & fut.error.msg)
++    elif fut.cancelled():
++      errors.add(openJobs[i].id & ": flush cancelled")
++    else:
++      let r = fut.read()
++      if r.isErr():
++        errors.add(openJobs[i].id & ": " & r.error().msg)
++  if errors.len > 0:
++    return err(persistencyErr(peBackend, errors.join("; ")))
++  return ok()
++
+ # ── Reads (async, typed errors) — string-lookup form ────────────────────
+ 
+ proc get*(
+diff --git a/logos_delivery/waku/rln/rln_evm/group_manager.nim b/logos_delivery/waku/rln/rln_evm/group_manager.nim
+index 4b3e7e8f..35c549e0 100644
+--- a/logos_delivery/waku/rln/rln_evm/group_manager.nim
++++ b/logos_delivery/waku/rln/rln_evm/group_manager.nim
+@@ -49,6 +49,13 @@ type
+     proofPathRefreshLoopFut: Future[void]
+     lastRootsRefreshMoment*: Moment
+     rootsRefreshInFlightFut*: Future[void]
++    paused: bool
++    reconnectFut: Future[void]
++    onReadinessChanged*: proc(ready: bool) {.gcsafe, raises: [].}
++
++proc notifyReadinessChanged(g: RlnEvmGroupManager, ready: bool) {.gcsafe, raises: [].} =
++  if not g.onReadinessChanged.isNil():
++    g.onReadinessChanged(ready)
+ 
+ # The below code is not working with the latest web3 version due to chainId being null (specifically on linea-sepolia)
+ # TODO: find better solution than this custom sendEthCallWithoutParams call
+@@ -56,6 +63,8 @@ type
+ proc fetchMerkleProofElements*(
+     g: RlnEvmGroupManager
+ ): Future[Result[seq[byte], string]] {.async.} =
++  let ethRpc = g.ethRpc.valueOr:
++    return err("Ethereum RPC client is not connected")
+   let membershipIndex = g.membershipIndex.get()
+   let index40 = stuint(membershipIndex, 40)
+ 
+@@ -66,9 +75,9 @@ proc fetchMerkleProofElements*(
+     paddedParam[paddedParam.len - indexBytes.len + i] = indexBytes[i]
+ 
+   let response = await sendEthCallWithParams(
+-    ethRpc = g.ethRpc.get(),
++    ethRpc = ethRpc,
+     functionSignature = methodSig,
+-    fromAddress = g.ethRpc.get().defaultAccount,
++    fromAddress = ethRpc.defaultAccount,
+     toAddress = fromHex(Address, g.ethContractAddress),
+     chainId = g.chainId,
+     params = paddedParam,
+@@ -79,15 +88,19 @@ proc fetchMerkleProofElements*(
+ proc fetchMerkleRoot*(
+     g: RlnEvmGroupManager
+ ): Future[Result[UInt256, string]] {.async.} =
++  let ethRpc = g.ethRpc.valueOr:
++    return err("Ethereum RPC client is not connected")
+   try:
+     let merkleRoot = await sendEthCallWithoutParams(
+-      ethRpc = g.ethRpc.get(),
++      ethRpc = ethRpc,
+       functionSignature = "root()",
+-      fromAddress = g.ethRpc.get().defaultAccount,
++      fromAddress = ethRpc.defaultAccount,
+       toAddress = fromHex(Address, g.ethContractAddress),
+       chainId = g.chainId,
+     )
+     return merkleRoot
++  except CancelledError as e:
++    raise e
+   except CatchableError:
+     debug "Failed to fetch Merkle root", error = getCurrentExceptionMsg()
+     return err("Failed to fetch merkle root: " & getCurrentExceptionMsg())
+@@ -95,12 +108,14 @@ proc fetchMerkleRoot*(
+ proc fetchMerkleRootsCache*(
+     g: RlnEvmGroupManager
+ ): Future[Result[seq[byte], string]] {.async.} =
++  let ethRpc = g.ethRpc.valueOr:
++    return err("Ethereum RPC client is not connected")
+   let
+     # using sendEthCallWithParams to get return type of seq[bytes] for getRecentRoots() function which returns an array of bytes32
+     merkleRoots = await sendEthCallWithParams(
+-      ethRpc = g.ethRpc.get(),
++      ethRpc = ethRpc,
+       functionSignature = "getRecentRoots()",
+-      fromAddress = g.ethRpc.get().defaultAccount,
++      fromAddress = ethRpc.defaultAccount,
+       toAddress = fromHex(Address, g.ethContractAddress),
+       chainId = g.chainId,
+     )
+@@ -109,10 +124,12 @@ proc fetchMerkleRootsCache*(
+ proc fetchNextFreeIndex*(
+     g: RlnEvmGroupManager
+ ): Future[Result[UInt256, string]] {.async.} =
++  let ethRpc = g.ethRpc.valueOr:
++    return err("Ethereum RPC client is not connected")
+   let nextFreeIndex = await sendEthCallWithoutParams(
+-    ethRpc = g.ethRpc.get(),
++    ethRpc = ethRpc,
+     functionSignature = "nextFreeIndex()",
+-    fromAddress = g.ethRpc.get().defaultAccount,
++    fromAddress = ethRpc.defaultAccount,
+     toAddress = fromHex(Address, g.ethContractAddress),
+     chainId = g.chainId,
+   )
+@@ -121,12 +138,14 @@ proc fetchNextFreeIndex*(
+ proc fetchMembershipStatus*(
+     g: RlnEvmGroupManager, idCommitment: IDCommitment
+ ): Future[Result[bool, string]] {.async.} =
++  let ethRpc = g.ethRpc.valueOr:
++    return err("Ethereum RPC client is not connected")
+   let params = idCommitment.reversed()
+   let responseBytes = (
+     await sendEthCallWithParams(
+-      ethRpc = g.ethRpc.get(),
++      ethRpc = ethRpc,
+       functionSignature = "isInMembershipSet(uint256)",
+-      fromAddress = g.ethRpc.get().defaultAccount,
++      fromAddress = ethRpc.defaultAccount,
+       toAddress = fromHex(Address, g.ethContractAddress),
+       chainId = g.chainId,
+       params = params,
+@@ -139,10 +158,12 @@ proc fetchMembershipStatus*(
+ proc fetchMaxMembershipRateLimit*(
+     g: RlnEvmGroupManager
+ ): Future[Result[UInt256, string]] {.async.} =
++  let ethRpc = g.ethRpc.valueOr:
++    return err("Ethereum RPC client is not connected")
+   let maxMembershipRateLimit = await sendEthCallWithoutParams(
+-    ethRpc = g.ethRpc.get(),
++    ethRpc = ethRpc,
+     functionSignature = "maxMembershipRateLimit()",
+-    fromAddress = g.ethRpc.get().defaultAccount,
++    fromAddress = ethRpc.defaultAccount,
+     toAddress = fromHex(Address, g.ethContractAddress),
+     chainId = g.chainId,
+   )
+@@ -324,18 +345,24 @@ method scheduleMerkleProofRefresh*(g: RlnEvmGroupManager) {.gcsafe, raises: [].}
+   ## leave the node unready until its next publish.
+   g.invalidateMerkleProofCache()
+ 
++  if g.paused or not g.initialized:
++    return
++
+   if not g.proofPathRefreshLoopFut.isNil() and not g.proofPathRefreshLoopFut.finished():
+     return
+ 
+   proc refreshLoop() {.async.} =
+-    while g.initialized and g.membershipIndex.isSome() and g.merkleProofCache.len == 0:
++    while not g.paused and g.initialized and g.membershipIndex.isSome() and
++        g.merkleProofCache.len == 0:
+       let res = await g.ensureFreshMerkleProofPath()
+       if res.isErr():
+         debug "merkle proof refresh failed, retrying", error = res.error
+       # A path can also come back uncached when invalidations keep racing the
+       # fetch, so back off whenever the cache is still empty.
+-      if g.merkleProofCache.len == 0:
++      if not g.paused and g.initialized and g.merkleProofCache.len == 0:
+         await sleepAsync(MerkleProofRefreshRetryInterval)
++    if not g.paused and g.initialized and g.merkleProofCache.len > 0:
++      g.notifyReadinessChanged(true)
+ 
+   g.proofPathRefreshLoopFut = refreshLoop()
+ 
+@@ -365,8 +392,10 @@ method register*(
+ ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+   ?checkInitialized(g)
+ 
+-  let ethRpc = g.ethRpc.get()
+-  let wakuRlnContract = g.wakuRlnContract.get()
++  let ethRpc = g.ethRpc.valueOr:
++    return err("Ethereum RPC client is not connected")
++  let wakuRlnContract = g.wakuRlnContract.valueOr:
++    return err("Waku RLN contract is not connected")
+ 
+   let gasPrice = (
+     await retryWrapper(
+@@ -519,6 +548,8 @@ method generateProof*(
+     rlnIdentifier = DefaultRlnIdentifier,
+ ): Future[Result[RateLimitProof, string]] {.async.} =
+   ## Generates an RLN proof using the cached Merkle proof and custom witness
++  if not g.initialized or g.rlnInstance.isNil:
++    return err("RlnEvmGroupManager is stopped")
+   # Ensure identity credentials and membership index are set
+   if g.idCredentials.isNone():
+     return err("identity credentials are not set")
+@@ -529,6 +560,8 @@ method generateProof*(
+ 
+   debug "Generating RLN proof"
+   let merkleProofPath = ?(await g.ensureFreshMerkleProofPath())
++  if not g.initialized or g.rlnInstance.isNil:
++    return err("RlnEvmGroupManager is stopped")
+ 
+   if (merkleProofPath.len mod 32) != 0:
+     return err("Invalid merkle proof cache length")
+@@ -574,6 +607,8 @@ method generateProof*(
+ method verifyProof*(
+     g: RlnEvmGroupManager, input: seq[byte], proof: RateLimitProof
+ ): Result[bool, string] {.gcsafe.} =
++  if not g.initialized or g.rlnInstance.isNil:
++    return err("RlnEvmGroupManager is stopped")
+   let validProof = verifyRlnProof(
+     g.rlnInstance, proof, input, g.validRoots.items().toSeq()
+   ).valueOr:
+@@ -605,6 +640,8 @@ proc establishConnection(
+             innerEthRpc = await newWeb3(clientUrl)
+             connected = true
+             break
++          except CancelledError as e:
++            raise e
+           except CatchableError:
+             debug "failed connect Eth client", error = getCurrentExceptionMsg()
+ 
+@@ -619,11 +656,121 @@ proc establishConnection(
+ 
+   return ok(ethRpc)
+ 
++proc bindEthRpc(g: RlnEvmGroupManager, ethRpc: Web3): Result[void, string] {.gcsafe.} =
++  if g.ethPrivateKey.isSome():
++    let pk = g.ethPrivateKey.get()
++    let parsedPk = keys.PrivateKey.fromHex(pk).valueOr:
++      return err("failed to parse the private key" & ": " & $error)
++    ethRpc.privateKey = Opt.some(parsedPk)
++    ethRpc.defaultAccount = ethRpc.privateKey.get().toPublicKey().toCanonicalAddress()
++
++  let contractAddress =
++    try:
++      web3.fromHex(web3.Address, g.ethContractAddress)
++    except ValueError as e:
++      return err("failed to parse contract address: " & e.msg)
++  let wakuRlnContract = ethRpc.contractSender(WakuRlnContract, contractAddress)
++
++  g.ethRpc = Opt.some(ethRpc)
++  g.wakuRlnContract = Opt.some(wakuRlnContract)
++  return ok()
++
++proc installDisconnectHandler(g: RlnEvmGroupManager, ethRpc: Web3) {.gcsafe.}
++
++proc spawnReconnect(g: RlnEvmGroupManager, fatalOnFailure: bool) {.gcsafe.} =
++  if g.paused or not g.initialized:
++    return
++  if not g.reconnectFut.isNil() and not g.reconnectFut.finished():
++    return
++
++  proc reconnectLoop() {.async.} =
++    while not g.paused and g.initialized:
++      let newEthRpc = (await g.establishConnection()).valueOr:
++        if g.paused or not g.initialized:
++          return
++        if fatalOnFailure:
++          error "Fatal: failed to reconnect to Ethereum clients after disconnect",
++            error = error
++          g.onFatalErrorAction("failed to reconnect to Ethereum clients: " & error)
++          return
++        debug "Failed to reconnect to Ethereum clients after resume, retrying",
++          error = error
++        await sleepAsync(MerkleProofRefreshRetryInterval)
++        continue
++
++      if g.paused or not g.initialized:
++        newEthRpc.ondisconnect = nil
++        try:
++          await noCancel newEthRpc.close()
++        except CatchableError as e:
++          debug "Failed to close superseded Ethereum RPC connection", error = e.msg
++        return
++
++      let bindRes = g.bindEthRpc(newEthRpc)
++      if bindRes.isErr():
++        error "Failed to configure reconnected Ethereum RPC client",
++          error = bindRes.error
++        newEthRpc.ondisconnect = nil
++        try:
++          await noCancel newEthRpc.close()
++        except CatchableError as e:
++          debug "Failed to close misconfigured Ethereum RPC connection", error = e.msg
++        return
++
++      var disconnected = false
++      newEthRpc.ondisconnect = proc() =
++        disconnected = true
++      g.validRoots.clear()
++      g.lastRootsRefreshMoment = default(Moment)
++      discard await g.updateRecentRoots()
++      if g.paused or not g.initialized:
++        return
++      if disconnected:
++        newEthRpc.ondisconnect = nil
++        g.ethRpc = Opt.none(Web3)
++        g.wakuRlnContract = Opt.none(WakuRlnContractWithSender)
++        g.notifyReadinessChanged(false)
++        try:
++          await noCancel newEthRpc.close()
++        except CatchableError as e:
++          debug "Failed to close disconnected Ethereum RPC connection", error = e.msg
++        continue
++      g.installDisconnectHandler(newEthRpc)
++      if g.idCredentials.isSome():
++        g.scheduleMerkleProofRefresh()
++      else:
++        g.notifyReadinessChanged(true)
++      return
++
++  g.reconnectFut = reconnectLoop()
++
++proc installDisconnectHandler(g: RlnEvmGroupManager, ethRpc: Web3) {.gcsafe.} =
++  ethRpc.ondisconnect = proc() =
++    if g.paused or not g.initialized:
++      return
++    info "Ethereum client disconnected, reconnecting"
++    if g.ethRpc.isSome() and g.ethRpc.get() == ethRpc:
++      g.ethRpc = Opt.none(Web3)
++      g.wakuRlnContract = Opt.none(WakuRlnContractWithSender)
++    g.notifyReadinessChanged(false)
++    g.spawnReconnect(fatalOnFailure = true)
++
+ method init*(g: RlnEvmGroupManager): Future[Result[void, string]] {.async.} =
+   # check if the Ethereum client is reachable
+   let ethRpc: Web3 = (await establishConnection(g)).valueOr:
+     return err("failed to connect to Ethereum clients: " & $error)
+ 
++  var initComplete = false
++  defer:
++    if not initComplete:
++      ethRpc.ondisconnect = nil
++      g.ethRpc = Opt.none(Web3)
++      g.wakuRlnContract = Opt.none(WakuRlnContractWithSender)
++      try:
++        await noCancel ethRpc.close()
++      except CatchableError as e:
++        debug "Failed to close Ethereum RPC after failed init", error = e.msg
++
+   let fetchedChainId = (
+     await retryWrapper(
+       RetryStrategy.new(),
+@@ -647,19 +794,7 @@ method init*(g: RlnEvmGroupManager): Future[Result[void, string]] {.async.} =
+ 
+   g.chainId = fetchedChainId
+ 
+-  if g.ethPrivateKey.isSome():
+-    let pk = g.ethPrivateKey.get()
+-    let parsedPk = keys.PrivateKey.fromHex(pk).valueOr:
+-      return err("failed to parse the private key" & ": " & $error)
+-    ethRpc.privateKey = Opt.some(parsedPk)
+-    ethRpc.defaultAccount =
+-      ethRpc.privateKey.get().toPublicKey().toCanonicalAddress().Address
+-
+-  let contractAddress = web3.fromHex(web3.Address, g.ethContractAddress)
+-  let wakuRlnContract = ethRpc.contractSender(WakuRlnContract, contractAddress)
+-
+-  g.ethRpc = Opt.some(ethRpc)
+-  g.wakuRlnContract = Opt.some(wakuRlnContract)
++  ?g.bindEthRpc(ethRpc)
+ 
+   if g.keystorePath.isSome() and g.keystorePassword.isSome():
+     if not fileExists(g.keystorePath.get()):
+@@ -696,39 +831,72 @@ method init*(g: RlnEvmGroupManager): Future[Result[void, string]] {.async.} =
+ 
+   g.rlnRelayMaxMessageLimit = cast[uint64](maxMembershipRateLimit)
+ 
+-  proc onDisconnect() {.async.} =
+-    info "Ethereum client disconnected, reconnecting"
+-
+-    let newEthRpc: Web3 = (await g.establishConnection()).valueOr:
+-      error "Fatal: failed to reconnect to Ethereum clients after disconnect",
+-        error = error
+-      g.onFatalErrorAction("failed to reconnect to Ethereum clients: " & error)
+-      return
+-
+-    newEthRpc.ondisconnect = ethRpc.ondisconnect
+-    g.ethRpc = Opt.some(newEthRpc)
+-
+-  ethRpc.ondisconnect = proc() =
+-    asyncSpawn onDisconnect()
+-
++  g.paused = false
+   g.initialized = true
++  g.installDisconnectHandler(ethRpc)
++  initComplete = true
+   return ok()
+ 
+-method stop*(
++method pause*(
+     g: RlnEvmGroupManager
+ ): Future[void] {.async: (raises: [CancelledError]).} =
+-  if not g.proofPathRefreshLoopFut.isNil():
+-    await g.proofPathRefreshLoopFut.cancelAndWait()
+-
+-  if g.ethRpc.isSome():
+-    g.ethRpc.get().ondisconnect = nil
++  ## Closes the Ethereum RPC connection, clears cached state, and stops loops.
++  ## Keeps the RLN instance and credentials for `resume`.
++  g.paused = true
++  g.invalidateMerkleProofCache()
++  g.validRoots.clear()
++  g.lastRootsRefreshMoment = default(Moment)
++  g.notifyReadinessChanged(false)
++
++  let rpcOpt = g.ethRpc
++  if rpcOpt.isSome():
++    rpcOpt.get().ondisconnect = nil
++    g.ethRpc = Opt.none(Web3)
++    g.wakuRlnContract = Opt.none(WakuRlnContractWithSender)
++
++  # Close the RPC client first so blocked eth_call futures abort promptly.
++  if rpcOpt.isSome():
+     try:
+-      await g.ethRpc.get().close()
++      await rpcOpt.get().close()
+     except CancelledError as e:
+       raise e
+     except CatchableError as e:
+       error "failed to close the Ethereum RPC connection", error = e.msg
+ 
++  var futs: seq[Future[void]]
++  if not g.reconnectFut.isNil():
++    futs.add(g.reconnectFut.cancelAndWait())
++  if not g.proofPathRefreshLoopFut.isNil():
++    futs.add(g.proofPathRefreshLoopFut.cancelAndWait())
++  if not g.proofPathRefreshInFlightFut.isNil():
++    futs.add(g.proofPathRefreshInFlightFut.cancelAndWait())
++  if not g.rootsRefreshInFlightFut.isNil():
++    futs.add(g.rootsRefreshInFlightFut.cancelAndWait())
++  try:
++    if futs.len > 0:
++      await allFutures(futs)
++  finally:
++    if not g.reconnectFut.isNil() and g.reconnectFut.finished():
++      g.reconnectFut = nil
++    if not g.proofPathRefreshLoopFut.isNil() and g.proofPathRefreshLoopFut.finished():
++      g.proofPathRefreshLoopFut = nil
++    if not g.proofPathRefreshInFlightFut.isNil() and
++        g.proofPathRefreshInFlightFut.finished():
++      g.proofPathRefreshInFlightFut = nil
++    if not g.rootsRefreshInFlightFut.isNil() and g.rootsRefreshInFlightFut.finished():
++      g.rootsRefreshInFlightFut = nil
++
++method resume*(g: RlnEvmGroupManager) {.gcsafe, raises: [].} =
++  if not g.paused or not g.initialized:
++    return
++  g.paused = false
++  g.spawnReconnect(fatalOnFailure = false)
++
++method stop*(
++    g: RlnEvmGroupManager
++): Future[void] {.async: (raises: [CancelledError]).} =
++  await g.pause()
++
+   if not g.rlnInstance.isNil:
+     ffi_rln_free(g.rlnInstance)
+     g.rlnInstance = nil
+diff --git a/logos_delivery/waku/rln/rln_evm/group_manager_base.nim b/logos_delivery/waku/rln/rln_evm/group_manager_base.nim
+index e2a6652a..cf03228c 100644
+--- a/logos_delivery/waku/rln/rln_evm/group_manager_base.nim
++++ b/logos_delivery/waku/rln/rln_evm/group_manager_base.nim
+@@ -97,6 +97,16 @@ method atomicBatch*(
+ ): Future[Result[void, string]] {.base, async: (raises: [CancelledError]).} =
+   return err("atomicBatch proc for " & $g.type & " is not implemented yet")
+ 
++method pause*(
++    g: RlnEvmGroupManagerBase
++): Future[void] {.base, async: (raises: [CancelledError]).} =
++  ## Stops background tasks and RPC connections while retaining local state.
++  discard
++
++method resume*(g: RlnEvmGroupManagerBase) {.base, gcsafe, raises: [].} =
++  ## Reconnects RPC and restarts background tasks after `pause`.
++  discard
++
+ method stop*(
+     g: RlnEvmGroupManagerBase
+ ): Future[void] {.base, async: (raises: [CancelledError]).} =
+diff --git a/logos_delivery/waku/rln/rln_evm/proof.nim b/logos_delivery/waku/rln/rln_evm/proof.nim
+index 85d237ed..954f6cbc 100644
+--- a/logos_delivery/waku/rln/rln_evm/proof.nim
++++ b/logos_delivery/waku/rln/rln_evm/proof.nim
+@@ -165,7 +165,7 @@ proc releaseDurably(
+ 
+ proc generateRLNProofWithNonce(
+     rlnEvm: RlnEvm, input: seq[byte], senderEpochTime: float64, nonce: Nonce
+-): Future[Result[seq[byte], string]] {.async: (raises: []).} =
++): Future[Result[seq[byte], string]] {.async: (raises: [CancelledError]).} =
+   ## Generates a proof against an already drawn `nonce`. Regenerating for an
+   ## unchanged (input, epoch, nonce) is safe: the revealed share is a function
+   ## of those three, so a regenerated proof reveals the same share and cannot
+@@ -175,6 +175,8 @@ proc generateRLNProofWithNonce(
+     let proof = (await rlnEvm.groupManager.generateProof(input, epoch, nonce)).valueOr:
+       return err("could not generate rln-v2 proof: " & $error)
+     return ok(proof.encode())
++  except CancelledError as e:
++    raise e
+   except CatchableError as e:
+     return err("exception generating rln proof: " & e.msg)
+ 
+@@ -188,7 +190,12 @@ proc generateRLNProof*(
+   let epochIndex = rlnEvm.epochIndexOf(senderEpochTime)
+   let nonce = (await rlnEvm.reserveDurably(epochIndex)).valueOr:
+     return err("could not get new message id to generate an rln proof: " & $error)
+-  let proof = await rlnEvm.generateRLNProofWithNonce(input, senderEpochTime, nonce)
++  let proof =
++    try:
++      await rlnEvm.generateRLNProofWithNonce(input, senderEpochTime, nonce)
++    except CancelledError as e:
++      await noCancel rlnEvm.releaseDurably(epochIndex, nonce)
++      raise e
+   if proof.isErr():
+     await rlnEvm.releaseDurably(epochIndex, nonce)
+   return proof
+@@ -231,7 +238,12 @@ proc generateRLNProofWithRootRefresh*(
+   ?rlnEvm.checkTimestampBounds(senderEpochTime)
+   let epochIndex = rlnEvm.epochIndexOf(senderEpochTime)
+   let nonce = ?(await rlnEvm.reserveDurably(epochIndex))
+-  let proof = await rlnEvm.proveWithRootRefresh(input, senderEpochTime, nonce)
++  let proof =
++    try:
++      await rlnEvm.proveWithRootRefresh(input, senderEpochTime, nonce)
++    except CancelledError as e:
++      await noCancel rlnEvm.releaseDurably(epochIndex, nonce)
++      raise e
+   if proof.isErr():
+     await rlnEvm.releaseDurably(epochIndex, nonce)
+   return proof
+diff --git a/logos_delivery/waku/rln/rln_evm/rln_evm.nim b/logos_delivery/waku/rln/rln_evm/rln_evm.nim
+index 153a5db5..ba02d90f 100644
+--- a/logos_delivery/waku/rln/rln_evm/rln_evm.nim
++++ b/logos_delivery/waku/rln/rln_evm/rln_evm.nim
+@@ -26,7 +26,9 @@ import
+   ./proof,
+   ./nullifier_log
+ 
+-import logos_delivery/waku/[common/error_handling, waku_core, waku_keystore]
++import
++  logos_delivery/waku/
++    [api/events/health_events, common/error_handling, waku_core, waku_keystore]
+ import logos_delivery/waku/rln/types as rln_api_types
+ import logos_delivery/waku/rln/rln_plugin
+ 
+@@ -38,11 +40,32 @@ export types, config, proof, nullifier_log
+ logScope:
+   topics = "waku rln"
+ 
++proc monitorEpochs(rlnEvm: RlnEvm) {.async.}
++
++proc pause*(rlnEvm: RlnEvm) {.async: (raises: [CancelledError]).} =
++  ## Stops epoch monitoring and closes the Ethereum RPC connection.
++  ## Keeps credentials and the RLN instance intact for `resume`.
++  if not rlnEvm.epochMonitorFuture.isNil():
++    await rlnEvm.epochMonitorFuture.cancelAndWait()
++    rlnEvm.epochMonitorFuture = nil
++
++  if not rlnEvm.groupManager.isNil():
++    await rlnEvm.groupManager.pause()
++
++proc resume*(rlnEvm: RlnEvm) {.gcsafe, raises: [].} =
++  ## Reconnects Ethereum RPC in the background and restarts epoch monitoring.
++  if not rlnEvm.groupManager.isNil():
++    rlnEvm.groupManager.resume()
++
++  if rlnEvm.epochMonitorFuture.isNil() or rlnEvm.epochMonitorFuture.finished():
++    rlnEvm.epochMonitorFuture = monitorEpochs(rlnEvm)
++
+ proc stop*(rlnEvm: RlnEvm) {.async: (raises: [CancelledError]).} =
+   ## stops the rln protocol and epochmonitoring
+ 
+   if not rlnEvm.epochMonitorFuture.isNil():
+     await rlnEvm.epochMonitorFuture.cancelAndWait()
++    rlnEvm.epochMonitorFuture = nil
+ 
+   # stop the group sync, and flush data to tree db
+   info "stopping rln"
+@@ -187,6 +210,14 @@ proc mount(
+     else:
+       (Opt.none(string), Opt.none(string))
+ 
++  let onReadinessChanged =
++    if brokerCtx.isSome():
++      let ctx = brokerCtx.get()
++      proc(ready: bool) {.gcsafe, raises: [].} =
++        EventRlnReadinessChange.emit(ctx, ready)
++    else:
++      nil
++
+   groupManager = RlnEvmGroupManager(
+     userMessageLimit: Opt.some(conf.userMessageLimit),
+     ethClientUrls: conf.ethClientUrls,
+@@ -199,11 +230,21 @@ proc mount(
+     ethPrivateKey: conf.ethPrivateKey,
+     membershipIndex: conf.credIndex,
+     onFatalErrorAction: conf.onFatalErrorAction,
++    onReadinessChanged: onReadinessChanged,
+   )
+ 
+-  # Initialize the groupManager
++  # Initialize the groupManager; free Rust RLN and RPC state on error or cancel.
++  var initComplete = false
++  defer:
++    if not initComplete:
++      try:
++        await noCancel groupManager.stop()
++      except CatchableError as e:
++        debug "Failed to clean up RLN group manager after failed init", error = e.msg
++
+   (await groupManager.init()).isOkOr:
+     return err("could not initialize the group manager: " & $error)
++  initComplete = true
+ 
+   # Prefetch the Merkle proof path so readiness does not wait for a publish.
+   if groupManager.idCredentials.isSome():
+@@ -244,6 +285,12 @@ proc isReady*(rlnEvm: RlnEvm): Future[bool] {.async: (raises: [CancelledError]).
+ proc toRlnPlugin*(rlnEvm: RlnEvm): RlnPlugin =
+   ## The node's handle on this backend (`node.rlnPlugin`). The closures
+   ## capture this instance, so each node reaches only its own backend.
++  proc pauseBackend(): Future[void] {.async: (raises: [CancelledError]).} =
++    await rlnEvm.pause()
++
++  proc resumeBackend() {.gcsafe, raises: [].} =
++    rlnEvm.resume()
++
+   proc stopBackend(): Future[void] {.async.} =
+     try:
+       await rlnEvm.stop() ## this can raise an exception
+@@ -333,6 +380,8 @@ proc toRlnPlugin*(rlnEvm: RlnEvm): RlnPlugin =
+ 
+   return RlnPlugin(
+     name: "onchain",
++    pause: pauseBackend,
++    resume: resumeBackend,
+     stop: stopBackend,
+     isReady: backendReady,
+     onProofRejected: proofRejected,
+diff --git a/logos_delivery/waku/rln/rln_evm/rpc_wrapper.nim b/logos_delivery/waku/rln/rln_evm/rpc_wrapper.nim
+index ec2f8cdb..28be88f1 100644
+--- a/logos_delivery/waku/rln/rln_evm/rpc_wrapper.nim
++++ b/logos_delivery/waku/rln/rln_evm/rpc_wrapper.nim
+@@ -70,6 +70,8 @@ proc sendEthCallWithoutParams*(
+   let resultBytes =
+     try:
+       await ethRpc.provider.eth_call(tx, "latest")
++    except CancelledError as e:
++      raise e
+     except CatchableError as e:
+       return err("eth_call failed for " & functionSignature & ": " & e.msg)
+ 
+@@ -107,6 +109,8 @@ proc sendEthCallWithParams*(
+   let resultBytes =
+     try:
+       await ethRpc.provider.eth_call(tx, "latest")
++    except CancelledError as e:
++      raise e
+     except CatchableError as e:
+       return err("eth_call failed for " & functionSignature & ": " & e.msg)
+ 
+diff --git a/logos_delivery/waku/rln/rln_plugin.nim b/logos_delivery/waku/rln/rln_plugin.nim
+index 29ecb5f6..55f19e97 100644
+--- a/logos_delivery/waku/rln/rln_plugin.nim
++++ b/logos_delivery/waku/rln/rln_plugin.nim
+@@ -28,6 +28,12 @@ type
+     ## Node core's handle on the mounted RLN backend. Closure fields may be
+     ## nil when the backend has no such concept.
+     name*: string ## for logs and metrics only, never for dispatch
++    pause*: proc(): Future[void] {.async: (raises: [CancelledError]), gcsafe.}
++      ## Stops network I/O and timers while keeping credentials for `resume`.
++      ## Nil when not applicable.
++    resume*: proc() {.gcsafe, raises: [].}
++      ## Restarts timers and reconnects network I/O without blocking.
++      ## Nil when not applicable.
+     stop*: proc(): Future[void] {.gcsafe, raises: [].}
+     isReady*: proc(): Future[bool] {.async: (raises: [CancelledError]), gcsafe.}
+     onProofRejected*: proc() {.gcsafe, raises: [].}
+diff --git a/logos_delivery/waku/waku_archive/archive.nim b/logos_delivery/waku/waku_archive/archive.nim
+index 8823e278..261fba6b 100644
+--- a/logos_delivery/waku/waku_archive/archive.nim
++++ b/logos_delivery/waku/waku_archive/archive.nim
+@@ -320,18 +320,22 @@ proc periodicMetricReport(self: WakuArchive) {.async.} =
+     await sleepAsync(WakuArchiveDefaultMetricsReportInterval)
+ 
+ proc start*(self: WakuArchive) =
+-  if self.retentionPolicies.len > 0:
++  if self.retentionPolicies.len > 0 and
++      (self.retentionPolicyHandle.isNil() or self.retentionPolicyHandle.finished()):
+     self.retentionPolicyHandle = self.periodicRetentionPolicy()
+ 
+-  self.metricsHandle = self.periodicMetricReport()
++  if self.metricsHandle.isNil() or self.metricsHandle.finished():
++    self.metricsHandle = self.periodicMetricReport()
+ 
+ proc stopWait*(self: WakuArchive) {.async.} =
+   var futures: seq[Future[void]]
+ 
+   if not self.retentionPolicyHandle.isNil():
+     futures.add(self.retentionPolicyHandle.cancelAndWait())
++    self.retentionPolicyHandle = nil
+ 
+-  if not self.metricsHandle.isNil:
++  if not self.metricsHandle.isNil():
+     futures.add(self.metricsHandle.cancelAndWait())
++    self.metricsHandle = nil
+ 
+   await noCancel(allFutures(futures))
+diff --git a/logos_delivery/waku/waku_filter_v2/client.nim b/logos_delivery/waku/waku_filter_v2/client.nim
+index 00640e90..99be6600 100644
+--- a/logos_delivery/waku/waku_filter_v2/client.nim
++++ b/logos_delivery/waku/waku_filter_v2/client.nim
+@@ -31,7 +31,7 @@ proc sendSubscribeRequest(
+     wfc: WakuFilterClient,
+     servicePeer: RemotePeerInfo,
+     filterSubscribeRequest: FilterSubscribeRequest,
+-): Future[FilterSubscribeResult] {.async: (raises: []).} =
++): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
+   trace "Sending filter subscribe request",
+     peerId = servicePeer.peerId, filterSubscribeRequest
+ 
+@@ -42,6 +42,8 @@ proc sendSubscribeRequest(
+       trace "Failed to dial filter service peer", servicePeer
+       logos_delivery_filter_errors.inc(labelValues = [dialFailure])
+       return err(FilterSubscribeError.peerDialFailure($servicePeer))
++  except CancelledError as exc:
++    raise exc
+   except CatchableError:
+     let errMsg = "failed to dialPeer: " & getCurrentExceptionMsg()
+     trace "failed to dialPeer", error = getCurrentExceptionMsg()
+@@ -49,12 +51,18 @@ proc sendSubscribeRequest(
+     return err(FilterSubscribeError.badResponse(errMsg))
+ 
+   let connection = connOpt.get()
++  var replied = false
+ 
+   defer:
+-    await connection.closeWithEOF()
++    if replied:
++      await connection.closeWithEOF()
++    else:
++      await noCancel connection.reset()
+ 
+   try:
+     await connection.writeLP(filterSubscribeRequest.encode())
++  except CancelledError as exc:
++    raise exc
+   except CatchableError:
+     let errMsg =
+       "exception in waku_filter_v2 client writeLP: " & getCurrentExceptionMsg()
+@@ -65,6 +73,8 @@ proc sendSubscribeRequest(
+   var respBuf: seq[byte]
+   try:
+     respBuf = await connection.readLp(DefaultMaxSubscribeResponseSize)
++  except CancelledError as exc:
++    raise exc
+   except CatchableError:
+     let errMsg =
+       "exception in waku_filter_v2 client readLp: " & getCurrentExceptionMsg()
+@@ -84,6 +94,8 @@ proc sendSubscribeRequest(
+     logos_delivery_filter_errors.inc(labelValues = [requestIdMismatch])
+     return err(FilterSubscribeError.badResponse(requestIdMismatch))
+ 
++  replied = true
++
+   if response.statusCode != 200:
+     trace "Filter subscribe error response", servicePeer, response
+     logos_delivery_filter_errors.inc(labelValues = [errorResponse])
+@@ -98,18 +110,22 @@ proc sendSubscribeRequest(
+ 
+ proc ping*(
+     wfc: WakuFilterClient, servicePeer: RemotePeerInfo, timeout = chronos.seconds(0)
+-): Future[FilterSubscribeResult] {.async.} =
++): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
+   debug "Sending ping", servicePeer = shortLog($servicePeer)
+   let requestId = generateRequestId(wfc.rng)
+   let filterSubscribeRequest = FilterSubscribeRequest.ping(requestId)
+ 
+   if timeout > chronos.seconds(0):
+     let fut = wfc.sendSubscribeRequest(servicePeer, filterSubscribeRequest)
+-    if not await fut.withTimeout(timeout):
+-      return err(
+-        FilterSubscribeError.parse(uint32(FilterSubscribeErrorKind.PEER_DIAL_FAILURE))
+-      )
+-    return fut.read()
++    try:
++      if not await fut.withTimeout(timeout):
++        return err(
++          FilterSubscribeError.parse(uint32(FilterSubscribeErrorKind.PEER_DIAL_FAILURE))
++        )
++      return fut.value()
++    finally:
++      if not fut.finished():
++        await noCancel fut.cancelAndWait()
+ 
+   return await wfc.sendSubscribeRequest(servicePeer, filterSubscribeRequest)
+ 
+@@ -118,7 +134,7 @@ proc subscribe*(
+     servicePeer: RemotePeerInfo,
+     pubsubTopic: PubsubTopic,
+     contentTopics: ContentTopic | seq[ContentTopic],
+-): Future[FilterSubscribeResult] {.async: (raises: []).} =
++): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
+   var contentTopicSeq: seq[ContentTopic]
+   when contentTopics is seq[ContentTopic]:
+     contentTopicSeq = contentTopics
+@@ -141,7 +157,7 @@ proc unsubscribe*(
+     servicePeer: RemotePeerInfo,
+     pubsubTopic: PubsubTopic,
+     contentTopics: ContentTopic | seq[ContentTopic],
+-): Future[FilterSubscribeResult] {.async: (raises: []).} =
++): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
+   var contentTopicSeq: seq[ContentTopic]
+   when contentTopics is seq[ContentTopic]:
+     contentTopicSeq = contentTopics
+@@ -161,7 +177,7 @@ proc unsubscribe*(
+ 
+ proc unsubscribeAll*(
+     wfc: WakuFilterClient, servicePeer: RemotePeerInfo
+-): Future[FilterSubscribeResult] {.async: (raises: []).} =
++): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
+   let requestId = generateRequestId(wfc.rng)
+   let filterSubscribeRequest =
+     FilterSubscribeRequest.unsubscribeAll(requestId = requestId)
+@@ -178,8 +194,11 @@ proc initProtocolHandler(wfc: WakuFilterClient) =
+       var buf: seq[byte]
+       try:
+         buf = await conn.readLp(int(DefaultMaxPushSize))
+-      except CancelledError, LPStreamError:
++      except CancelledError:
++        return
++      except LPStreamError:
+         debug "Error while reading conn", error = getCurrentExceptionMsg()
++        return
+ 
+       let msgPush = MessagePush.decode(buf).valueOr:
+         debug "Failed to decode message push", peerId = conn.peerId, error = $error
+diff --git a/logos_delivery/waku/waku_lightpush/client.nim b/logos_delivery/waku/waku_lightpush/client.nim
+index 2d3f2382..cfa81c07 100644
+--- a/logos_delivery/waku/waku_lightpush/client.nim
++++ b/logos_delivery/waku/waku_lightpush/client.nim
+@@ -45,8 +45,12 @@ proc sendPushRequest(
+         PublishLocalErrorCode.DialFailure,
+       )
+ 
++  var replied = false
+   defer:
+-    await connection.closeWithEOF()
++    if replied:
++      await connection.closeWithEOF()
++    else:
++      await noCancel connection.reset()
+ 
+   try:
+     await connection.writeLP(req.encode())
+@@ -90,6 +94,7 @@ proc sendPushRequest(
+       PublishLocalErrorCode.ResponseRequestIdMismatch,
+     )
+ 
++  replied = true
+   return toPushResult(response)
+ 
+ proc publish*(
+diff --git a/logos_delivery/waku/waku_lightpush_legacy/client.nim b/logos_delivery/waku/waku_lightpush_legacy/client.nim
+index 67b512a3..4a96e076 100644
+--- a/logos_delivery/waku/waku_lightpush_legacy/client.nim
++++ b/logos_delivery/waku/waku_lightpush_legacy/client.nim
+@@ -34,8 +34,12 @@ proc sendPushRequest(
+     return err(dialFailure)
+   let connection = connOpt.get()
+ 
++  var replied = false
+   defer:
+-    await connection.closeWithEOF()
++    if replied:
++      await connection.closeWithEOF()
++    else:
++      await noCancel connection.reset()
+ 
+   let rpc = PushRPC(requestId: generateRequestId(wl.rng), request: Opt.some(req))
+   await connection.writeLP(rpc.encode())
+@@ -55,6 +59,7 @@ proc sendPushRequest(
+     logos_delivery_lightpush_errors.inc(labelValues = [emptyResponseBodyFailure])
+     return err(emptyResponseBodyFailure)
+ 
++  replied = true
+   let response = pushResponseRes.response.get()
+   if not response.isSuccess:
+     if response.info.isSome():
+diff --git a/logos_delivery/waku/waku_metadata/protocol.nim b/logos_delivery/waku/waku_metadata/protocol.nim
+index ea9c3e20..a37f10d0 100644
+--- a/logos_delivery/waku/waku_metadata/protocol.nim
++++ b/logos_delivery/waku/waku_metadata/protocol.nim
+@@ -31,10 +31,12 @@ proc respond(
+     clusterId: Opt.some(m.clusterId.uint32), shards: m.getShards().mapIt(it.uint32)
+   )
+ 
+-  let res = catch:
++  try:
+     await conn.writeLP(response.encode())
+-  res.isOkOr:
+-    return err(error.msg)
++  except CancelledError as exc:
++    raise exc
++  except CatchableError as exc:
++    return err(exc.msg)
+ 
+   return ok()
+ 
+@@ -45,38 +47,54 @@ proc request*(
+     clusterId: Opt.some(m.clusterId), shards: m.getShards().mapIt(it.uint32)
+   )
+ 
+-  let writeRes = catch:
++  var readOk = false
++  defer:
++    if readOk:
++      try:
++        await conn.closeWithEof()
++      except CatchableError as exc:
++        debug "Failed to close WakuMetadata request stream", error = exc.msg
++    else:
++      await noCancel conn.reset()
++
++  try:
+     await conn.writeLP(request.encode())
+-  let readRes = catch:
+-    await conn.readLp(RpcResponseMaxBytes)
+-
+-  # close no matter what
+-  let closeRes = catch:
+-    await conn.closeWithEof()
+-  closeRes.isOkOr:
+-    return err("close failed: " & error.msg)
+-
+-  writeRes.isOkOr:
+-    return err("write failed: " & error.msg)
+-
+-  let buffer = readRes.valueOr:
+-    return err("read failed: " & error.msg)
++  except CancelledError as exc:
++    raise exc
++  except CatchableError as exc:
++    return err("write failed: " & exc.msg)
++
++  var buffer: seq[byte]
++  try:
++    buffer = await conn.readLp(RpcResponseMaxBytes)
++  except CancelledError as exc:
++    raise exc
++  except CatchableError as exc:
++    return err("read failed: " & exc.msg)
+ 
+   let response = WakuMetadataResponse.decode(buffer).valueOr:
+     return err("decode failed: " & $error)
+ 
++  readOk = true
+   return ok(response)
+ 
+ proc initProtocolHandler(m: WakuMetadata) =
+   proc handler(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
++    var responded = false
+     defer:
+-      # close, no data is expected
+-      await conn.closeWithEof()
++      if responded:
++        # close, no data is expected
++        await conn.closeWithEof()
++      else:
++        await noCancel conn.reset()
+ 
+-    let res = catch:
+-      await conn.readLp(RpcResponseMaxBytes)
+-    let buffer = res.valueOr:
+-      error "Connection reading error", error = error.msg
++    var buffer: seq[byte]
++    try:
++      buffer = await conn.readLp(RpcResponseMaxBytes)
++    except CancelledError as exc:
++      raise exc
++    except CatchableError as exc:
++      error "Connection reading error", error = exc.msg
+       return
+ 
+     let response = WakuMetadataResponse.decode(buffer).valueOr:
+@@ -91,7 +109,13 @@ proc initProtocolHandler(m: WakuMetadata) =
+       peer = conn.peerId
+ 
+     try:
+-      discard await m.respond(conn)
++      let respondRes = await m.respond(conn)
++      if respondRes.isOk():
++        responded = true
++      else:
++        error "Failed to respond to WakuMetadata request", error = respondRes.error
++    except CancelledError as exc:
++      raise exc
+     except CatchableError:
+       error "Failed to respond to WakuMetadata request",
+         error = getCurrentExceptionMsg()
+diff --git a/logos_delivery/waku/waku_peer_exchange/client.nim b/logos_delivery/waku/waku_peer_exchange/client.nim
+index f3c2d2f5..15a15788 100644
+--- a/logos_delivery/waku/waku_peer_exchange/client.nim
++++ b/logos_delivery/waku/waku_peer_exchange/client.nim
+@@ -27,15 +27,21 @@ proc new*(T: type WakuPeerExchangeClient, peerManager: PeerManager): T =
+ 
+ proc request*(
+     wpx: WakuPeerExchangeClient, numPeers = DefaultPXNumPeersReq, conn: Connection
+-): Future[WakuPeerExchangeResult[PeerExchangeResponse]] {.async: (raises: []).} =
++): Future[WakuPeerExchangeResult[PeerExchangeResponse]] {.
++    async: (raises: [CancelledError])
++.} =
+   let rpc = PeerExchangeRpc.makeRequest(numPeers)
+ 
+   var buffer: seq[byte]
++  var readOk = false
+   var callResult =
+     (status_code: PeerExchangeResponseStatusCode.SUCCESS, status_desc: Opt.none(string))
+   try:
+     await conn.writeLP(rpc.encode())
+     buffer = await conn.readLp(DefaultMaxRpcSize.int)
++    readOk = true
++  except CancelledError as exc:
++    raise exc
+   except CatchableError as exc:
+     debug "Exception when handling peer exchange request", error = exc.msg
+     logos_delivery_px_client_errors.inc(
+@@ -46,8 +52,11 @@ proc request*(
+       status_desc: Opt.some($exc.msg),
+     )
+   finally:
+-    # close, no more data is expected
+-    await conn.closeWithEof()
++    if readOk:
++      # close, no more data is expected
++      await conn.closeWithEof()
++    else:
++      await noCancel conn.reset()
+ 
+   if callResult.status_code != PeerExchangeResponseStatusCode.SUCCESS:
+     debug "Peer exchange request failed", status_code = callResult.status_code
+@@ -74,7 +83,9 @@ proc request*(
+ 
+ proc request*(
+     wpx: WakuPeerExchangeClient, numPeers = DefaultPXNumPeersReq, peer: RemotePeerInfo
+-): Future[WakuPeerExchangeResult[PeerExchangeResponse]] {.async: (raises: []).} =
++): Future[WakuPeerExchangeResult[PeerExchangeResponse]] {.
++    async: (raises: [CancelledError])
++.} =
+   try:
+     let connOpt = await wpx.peerManager.dialPeer(peer, WakuPeerExchangeCodec)
+     if connOpt.isNone():
+@@ -86,6 +97,8 @@ proc request*(
+         )
+       )
+     return await wpx.request(numPeers, connOpt.get())
++  except CancelledError as exc:
++    raise exc
+   except CatchableError:
+     debug "Peer exchange request exception", error = getCurrentExceptionMsg()
+     return err(
+@@ -97,7 +110,9 @@ proc request*(
+ 
+ proc request*(
+     wpx: WakuPeerExchangeClient, numPeers = DefaultPXNumPeersReq
+-): Future[WakuPeerExchangeResult[PeerExchangeResponse]] {.async: (raises: []).} =
++): Future[WakuPeerExchangeResult[PeerExchangeResponse]] {.
++    async: (raises: [CancelledError])
++.} =
+   let peerOpt = wpx.peerManager.selectPeer(WakuPeerExchangeCodec)
+   if peerOpt.isNone():
+     logos_delivery_px_client_errors.inc(labelValues = [peerNotFoundFailure])
+diff --git a/logos_delivery/waku/waku_peer_exchange/protocol.nim b/logos_delivery/waku/waku_peer_exchange/protocol.nim
+index 23e3ce95..6367c29b 100644
+--- a/logos_delivery/waku/waku_peer_exchange/protocol.nim
++++ b/logos_delivery/waku/waku_peer_exchange/protocol.nim
+@@ -175,7 +175,14 @@ proc pingCache(wpx: WakuPeerExchange) {.async: (raises: [CancelledError]).} =
+   ## Keeps the entries that answer and drops the others.
+   let peerIds = toSeq(wpx.enrCache.keys)
+   let pings = peerIds.mapIt(wpx.ping(wpx.enrCache.getOrDefault(it).record))
+-  await allFutures(pings)
++  try:
++    await allFutures(pings)
++  except CancelledError as exc:
++    for pingFut in pings:
++      if not pingFut.finished():
++        pingFut.cancelSoon()
++    let _ = await noCancel allFinished(pings)
++    raise exc
+   var dropped = 0
+   for i, peerId in peerIds:
+     if peerId notin wpx.enrCache:
+diff --git a/logos_delivery/waku/waku_rendezvous/client.nim b/logos_delivery/waku/waku_rendezvous/client.nim
+index cab8f9c0..d68fee8c 100644
+--- a/logos_delivery/waku/waku_rendezvous/client.nim
++++ b/logos_delivery/waku/waku_rendezvous/client.nim
+@@ -55,7 +55,7 @@ proc mixPubKeyFromHex*(mixKey: string): Opt[Curve25519Key] =
+ 
+ proc requestAll*(
+     self: WakuRendezVousClient
+-): Future[Result[void, string]] {.async: (raises: []).} =
++): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
+   trace "Waku rendezvous client requests started"
+ 
+   let namespace = computeMixNamespace(self.clusterId)
+@@ -68,6 +68,8 @@ proc requestAll*(
+   try:
+     # Use the libp2p rendezvous request method
+     records = await requestRecords(self.rdv, namespace, PeersRequestedCount, rpi.peerId)
++  except CancelledError as exc:
++    raise exc
+   except CatchableError as e:
+     return err("rendezvous request failed: " & e.msg)
+ 
+@@ -171,5 +173,6 @@ proc isRunning*(self: WakuRendezVousClient): bool =
+ proc stopWait*(self: WakuRendezVousClient) {.async: (raises: []).} =
+   if not self.periodicRequestFut.isNil():
+     await self.periodicRequestFut.cancelAndWait()
++    self.periodicRequestFut = nil
+ 
+   info "Waku rendezvous client stopped"
+diff --git a/logos_delivery/waku/waku_rendezvous/protocol.nim b/logos_delivery/waku/waku_rendezvous/protocol.nim
+index b6dcf000..c939445e 100644
+--- a/logos_delivery/waku/waku_rendezvous/protocol.nim
++++ b/logos_delivery/waku/waku_rendezvous/protocol.nim
+@@ -227,9 +227,12 @@ method start*(self: WakuRendezVous) {.async: (raises: [CancelledError]).} =
+   info "Waku rendezvous discovery started"
+ 
+ method stop*(self: WakuRendezVous) {.async: (raises: []).} =
++  if not self.started:
++    return
+   self.started = false
+   if not self.periodicRegistrationFut.isNil():
+     await self.periodicRegistrationFut.cancelAndWait()
++    self.periodicRegistrationFut = nil
+ 
+   # Stop the parent GenericRendezVous (stops the register deletion loop)
+   await procCall GenericRendezVous[WakuPeerRecord](self).stop()
+diff --git a/logos_delivery/waku/waku_store/client.nim b/logos_delivery/waku/waku_store/client.nim
+index ffef9a6f..b4b70d71 100644
+--- a/logos_delivery/waku/waku_store/client.nim
++++ b/logos_delivery/waku/waku_store/client.nim
+@@ -3,6 +3,7 @@ import libp2p/crypto/crypto
+ 
+ import std/[tables, sequtils, random], results, chronicles, chronos, metrics
+ import
++  ../node/delivery_dialer,
+   ../node/peer_manager,
+   ../utils/requests,
+   ../waku_core,
+@@ -67,11 +68,15 @@ proc sendStoreRequest(
+     self: WakuStoreClient, request: StoreQueryRequest, connection: Connection
+ ): Future[StoreQueryResult] {.async, gcsafe.} =
+   var req = request
++  var replied = false
+ 
+   self.peerManager.addActiveStoreRequest(connection.peerId)
+   defer:
+     self.peerManager.removeActiveStoreRequest(connection.peerId)
+-    asyncSpawn connection.close()
++    if replied:
++      asyncSpawn connection.close()
++    else:
++      await noCancel connection.reset()
+ 
+   if req.requestId == "":
+     req.requestId = generateRequestId(self.rng)
+@@ -90,6 +95,7 @@ proc sendStoreRequest(
+   let res = StoreQueryResponse.decode(buf).valueOr:
+     logos_delivery_store_errors.inc(labelValues = [DecodeRpcFailure])
+     return err(StoreError(kind: ErrorCode.BAD_RESPONSE, cause: DecodeRpcFailure))
++  replied = true
+ 
+   if res.statusCode != uint32(StatusCode.SUCCESS):
+     logos_delivery_store_errors.inc(labelValues = [NoSuccessStatusCode])
+@@ -237,7 +243,7 @@ proc queryAndRecordFailure(
+       err(StoreError(kind: ErrorCode.BAD_RESPONSE, cause: e.msg))
+   if response.isOk():
+     self.failures.del(peer.peerId)
+-  else:
++  elif not self.peerManager.switch.dialsAborted():
+     self.recordFailure(peer.peerId, response.error)
+   return response
+ 
+diff --git a/logos_delivery/waku/waku_store/resume.nim b/logos_delivery/waku/waku_store/resume.nim
+index d9618d8f..4278ac55 100644
+--- a/logos_delivery/waku/waku_store/resume.nim
++++ b/logos_delivery/waku/waku_store/resume.nim
+@@ -212,6 +212,9 @@ proc periodicSetLastOnline(self: StoreResume) {.async.} =
+       error "failed to set last online timestamp", error, time = ts
+ 
+ proc start*(self: StoreResume) {.async.} =
++  if RawStmtPtr(self.replaceStmt).isNil():
++    debug "Store resume storage is closed, skipping start"
++    return
+   # start resume process, will try thrice.
+   var tries = 3
+   while tries > 0:
+@@ -226,9 +229,13 @@ proc start*(self: StoreResume) {.async.} =
+   # starting periodic storage of last online timestamp
+   self.handle = self.periodicSetLastOnline()
+ 
+-proc stopWait*(self: StoreResume) {.async.} =
++proc stopLoop*(self: StoreResume) {.async: (raises: []).} =
+   if not self.handle.isNil():
+     await noCancel(self.handle.cancelAndWait())
++    self.handle = nil
++
++proc stopWait*(self: StoreResume) {.async.} =
++  await self.stopLoop()
+ 
+   # SQLite leaves a second finalize of the same statement undefined.
+   if RawStmtPtr(self.replaceStmt).isNil():
+diff --git a/tests/api/test_entry_layer.nim b/tests/api/test_entry_layer.nim
+index 752b5fc3..726e8ef6 100644
+--- a/tests/api/test_entry_layer.nim
++++ b/tests/api/test_entry_layer.nim
+@@ -198,8 +198,9 @@ suite "LogosDelivery - entry layer selection":
+     check:
+       response.status == 200
+       response.data.mapIt(it.payload) == @[toRelayWakuMessage(message).payload]
+-      # The node start adds its own push handler. The REST mount adds none.
+-      filterClient.isNil() or filterClient.pushHandlers.len == pushHandlerCount + 1
++      # The node registers its push handler once across restarts.
++      # The REST mount adds none.
++      filterClient.isNil() or filterClient.pushHandlers.len == pushHandlerCount
+ 
+     await rest.stop(node)
+     (await node.stop()).isOkOr:
+diff --git a/tests/node/test_wakunode_peer_exchange.nim b/tests/node/test_wakunode_peer_exchange.nim
+index 68a68eb2..cc097153 100644
+--- a/tests/node/test_wakunode_peer_exchange.nim
++++ b/tests/node/test_wakunode_peer_exchange.nim
+@@ -261,3 +261,42 @@ suite "Waku Peer Exchange with discv5":
+       await allFutures(
+         [node1.stop(), node2.stop(), node3.stop(), disc1.stop(), disc2.stop()]
+       )
++
++  asyncTest "cancelled peer exchange request resets stalled stream and cancels promptly":
++    let requestSeen = newAsyncEvent()
++    let release = newAsyncEvent()
++
++    proc hold(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
++      try:
++        discard await conn.readLp(DefaultMaxRpcSize.int)
++      except LPStreamError:
++        return
++      requestSeen.fire()
++      await release.wait()
++      await conn.close()
++
++    let serverSwitch = newStandardSwitch()
++    serverSwitch.mount(
++      LPProtocol.new(codecs = @[WakuPeerExchangeCodec], handler = hold)
++    )
++    let clientNode = newTestWakuNode(
++      generateSecp256k1Key(), parseIpAddress("127.0.0.1"), Port(0), quicEnabled = false
++    )
++    await clientNode.mountPeerExchangeClient()
++    await allFutures(serverSwitch.start(), clientNode.start())
++    defer:
++      release.fire()
++      await allFutures(clientNode.stop(), serverSwitch.stop())
++
++    let serverPeer = serverSwitch.peerInfo.toRemotePeerInfo()
++    clientNode.peerManager.addServicePeer(serverPeer, WakuPeerExchangeCodec)
++
++    let fetchFut = clientNode.fetchPeerExchangePeers(1)
++    let seen = await requestSeen.wait().withTimeout(chronos.seconds(5))
++    check seen
++
++    fetchFut.cancelSoon()
++    let done = await fetchFut.join().withTimeout(chronos.seconds(2))
++    check:
++      done
++      fetchFut.cancelled()
+diff --git a/tests/node/test_wakunode_restart.nim b/tests/node/test_wakunode_restart.nim
+index 2b77be31..d0e8696a 100644
+--- a/tests/node/test_wakunode_restart.nim
++++ b/tests/node/test_wakunode_restart.nim
+@@ -1,10 +1,52 @@
+ {.used.}
+ 
+-import testutils/unittests, chronos
++import std/[importutils, net, os, tables]
++import testutils/unittests, chronos, results
+ import libp2p/switch
++import libp2p/crypto/crypto
++import libp2p/protocols/connectivity/autonat/service
+ 
+-import logos_delivery/waku/[waku_node, waku_core, node/peer_manager]
+-import ../testlib/[wakucore, wakunode]
++import
++  logos_delivery/waku/[
++    waku_node,
++    waku_core,
++    waku_relay/protocol,
++    waku_filter_v2/client,
++    discovery/autonat_service,
++    rln/rln_plugin,
++    rln/types as rln_types,
++    waku_store/resume,
++    node/health_monitor/online_monitor,
++    net/net_config,
++    node/peer_manager,
++    node/subscription_manager,
++  ]
++import ../testlib/[wakucore, wakunode, testasync]
++
++type BlockingStartService = ref object of Service
++  entered: AsyncEvent
++  release: AsyncEvent
++  blockOnce: bool
++  inStart: bool
++  stoppedWhileStarting: bool
++
++method start*(
++    s: BlockingStartService, switch: Switch
++) {.async: (raises: [CancelledError, LPError]).} =
++  if s.blockOnce:
++    s.blockOnce = false
++    s.inStart = true
++    defer:
++      s.inStart = false
++    s.entered.fire()
++    await s.release.wait()
++
++method stop*(
++    s: BlockingStartService, switch: Switch
++) {.async: (raises: [CancelledError]).} =
++  if s.inStart:
++    s.stoppedWhileStarting = true
++  s.release.fire()
+ 
+ suite "WakuNode - restart (#3979)":
+   asyncTest "start -> stop -> start re-opens the listener promptly":
+@@ -37,3 +79,314 @@ suite "WakuNode - restart (#3979)":
+       node1.switch.peerInfo.listenAddrs.len > 0
+ 
+     await allFutures(node1.stop(), node2.stop())
++
++  asyncTest "restart rebinds ephemeral port keeps one filter handler and clears stopped unsubscribe":
++    privateAccess(WakuFilterClient)
++    privateAccess(SubscriptionManager)
++    let node = newTestWakuNode(
++      generateSecp256k1Key(),
++      bindIp = parseIpAddress("127.0.0.1"),
++      bindPort = Port(0),
++      quicEnabled = false,
++    )
++    await node.mountFilterClient()
++    await node.start()
++    defer:
++      await node.stop()
++
++    let firstPorts = getPorts(node.switch.peerInfo.listenAddrs).valueOr:
++      raiseAssert error
++    require firstPorts.tcpPort.isSome()
++    let firstTcpPort = firstPorts.tcpPort.get()
++    check node.wakuFilterClient.pushHandlers.len == 1
++
++    # Seed an edge filter shard state, stop the node, then unsubscribe while stopped.
++    let subRes =
++      node.subscriptionManager.subscribe(DefaultPubsubTopic, DefaultContentTopic)
++    require subRes.isOk()
++    node.subscriptionManager.edgeFilterSubStates[DefaultPubsubTopic] =
++      EdgeFilterSubState()
++
++    await node.stopTransport()
++
++    let unsubRes =
++      node.subscriptionManager.unsubscribe(DefaultPubsubTopic, DefaultContentTopic)
++    check:
++      unsubRes.isOk()
++      DefaultPubsubTopic notin node.subscriptionManager.edgeFilterSubStates
++
++    # Occupy the previous ephemeral port so restart only succeeds by rebinding Port(0).
++    let occupier = createStreamServer(initTAddress("127.0.0.1", firstTcpPort))
++    defer:
++      await occupier.closeWait()
++
++    await node.start()
++    let secondPorts = getPorts(node.switch.peerInfo.listenAddrs).valueOr:
++      raiseAssert error
++    require secondPorts.tcpPort.isSome()
++    check:
++      node.started
++      secondPorts.tcpPort.get() != firstTcpPort
++      node.wakuFilterClient.pushHandlers.len == 1
++
++  asyncTest "stopTransport pauses RLN plugin and start resumes while stop frees it once":
++    var
++      pauseCalls = 0
++      resumeCalls = 0
++      stopCalls = 0
++
++    let node = newTestWakuNode(
++      generateSecp256k1Key(),
++      bindIp = parseIpAddress("127.0.0.1"),
++      bindPort = Port(0),
++      quicEnabled = false,
++    )
++    node.rlnPlugin = Opt.some(
++      RlnPlugin(
++        name: "stub",
++        pause: proc(): Future[void] {.async: (raises: [CancelledError]).} =
++          pauseCalls.inc(),
++        resume: proc() {.gcsafe, raises: [].} =
++          resumeCalls.inc(),
++        stop: proc(): Future[void] {.async.} =
++          stopCalls.inc(),
++      )
++    )
++
++    await node.start()
++    check:
++      pauseCalls == 0
++      resumeCalls == 1
++      stopCalls == 0
++
++    await node.stopTransport()
++    check:
++      pauseCalls == 1
++      resumeCalls == 1
++      stopCalls == 0
++
++    await node.stopTransport()
++    check:
++      pauseCalls == 1
++      resumeCalls == 1
++      stopCalls == 0
++
++    await node.start()
++    check:
++      pauseCalls == 1
++      resumeCalls == 2
++      stopCalls == 0
++
++    await node.stop()
++    check:
++      pauseCalls == 2
++      stopCalls == 1
++      node.rlnPlugin.isNone()
++
++    await node.stop()
++    check:
++      pauseCalls == 2
++      stopCalls == 1
++      node.rlnPlugin.isNone()
++
++  asyncTest "stopEdgeFilterLoops tolerates concurrent unsubscribe while cancelling pending":
++    privateAccess(SubscriptionManager)
++    let node = newTestWakuNode(
++      generateSecp256k1Key(),
++      bindIp = parseIpAddress("127.0.0.1"),
++      bindPort = Port(0),
++      quicEnabled = false,
++    )
++    await node.mountFilterClient()
++    await node.start()
++    defer:
++      await node.stop()
++
++    let subRes =
++      node.subscriptionManager.subscribe(DefaultPubsubTopic, DefaultContentTopic)
++    require subRes.isOk()
++
++    let blocker = newAsyncEvent()
++    proc pendingOp() {.async: (raises: [CancelledError]).} =
++      try:
++        await blocker.wait()
++      finally:
++        # Unsubscribe the shard while stopEdgeFilterLoops is awaiting cancelAndWait.
++        discard
++          node.subscriptionManager.unsubscribe(DefaultPubsubTopic, DefaultContentTopic)
++
++    var state = EdgeFilterSubState()
++    state.pending.add(pendingOp())
++    node.subscriptionManager.edgeFilterSubStates[DefaultPubsubTopic] = state
++
++    await node.subscriptionManager.stopEdgeFilterLoops()
++    check DefaultPubsubTopic notin node.subscriptionManager.edgeFilterSubStates
++
++  asyncTest "reentrant WakuNode stop frees RLN plugin only once":
++    var stopCalls = 0
++    let stopEntered = newAsyncEvent()
++    let stopRelease = newAsyncEvent()
++
++    let node = newTestWakuNode(
++      generateSecp256k1Key(),
++      bindIp = parseIpAddress("127.0.0.1"),
++      bindPort = Port(0),
++      quicEnabled = false,
++    )
++    let stopHook = proc(): Future[void] {.async.} =
++      stopCalls.inc()
++      stopEntered.fire()
++      await stopRelease.wait()
++    node.rlnPlugin = Opt.some(RlnPlugin(name: "stub", stop: stopHook))
++
++    let stop1 = node.stop()
++    check await stopEntered.wait().withTimeout(chronos.seconds(2))
++    let stop2 = node.stop()
++    stopRelease.fire()
++    await allFutures(stop1, stop2)
++    check:
++      stopCalls == 1
++      node.rlnPlugin.isNone()
++
++  asyncTest "stopOnlineMonitor clears online state and notifies observers":
++    let
++      node1 = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
++      node2 = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
++    await allFutures(node1.start(), node2.start())
++    defer:
++      await allFutures(node1.stop(), node2.stop())
++
++    await node1.connectToNodes(@[node2.peerInfo.toRemotePeerInfo()])
++
++    let monitor = OnlineMonitor.init(@[])
++    monitor.setPeerStoreToOnlineMonitor(node1.switch.peerStore)
++    var states: seq[bool]
++    monitor.addOnlineStateObserver(
++      proc(online: bool) {.gcsafe, raises: [].} =
++        states.add(online)
++    )
++    monitor.startOnlineMonitor()
++
++    checkUntilTimeout:
++      monitor.amIOnline()
++
++    await monitor.stopOnlineMonitor()
++    check:
++      not monitor.amIOnline()
++      states.len >= 2
++      states[0] == true
++      states[^1] == false
++
++  asyncTest "remounting RLN after stop replaces validation without duplicate validators":
++    privateAccess(WakuRelay)
++    let node = newTestWakuNode(
++      generateSecp256k1Key(),
++      bindIp = parseIpAddress("127.0.0.1"),
++      bindPort = Port(0),
++      quicEnabled = false,
++    )
++    let relayRes = await node.mountRelay()
++    require relayRes.isOk()
++
++    var plugin1Alive = true
++    var plugin1Calls = 0
++    var plugin2Calls = 0
++    let plugin1 = RlnPlugin(
++      name: "rln-1",
++      validateProof: proc(
++          msg: WakuMessage
++      ): Future[Result[rln_types.ValidationResult, RlnError]] {.async.} =
++        plugin1Calls.inc()
++        if plugin1Alive:
++          return ok(rln_types.ValidationResult(verdict: ProofVerdict.Valid))
++        return ok(rln_types.ValidationResult(verdict: ProofVerdict.Invalid)),
++      stop: proc(): Future[void] {.async.} =
++        plugin1Alive = false,
++    )
++    let plugin2 = RlnPlugin(
++      name: "rln-2",
++      validateProof: proc(
++          msg: WakuMessage
++      ): Future[Result[rln_types.ValidationResult, RlnError]] {.async.} =
++        plugin2Calls.inc()
++        return ok(rln_types.ValidationResult(verdict: ProofVerdict.Valid)),
++    )
++
++    node.mountRln(plugin1, RlnCommonConf(disableValidation: false))
++    await node.start()
++    let msg = fakeWakuMessage()
++    let firstValid = await node.wakuRelay.validateMessage(DefaultPubsubTopic, msg)
++    check:
++      firstValid.isOk()
++      plugin1Calls == 1
++
++    await node.stop()
++    check node.rlnPlugin.isNone()
++
++    node.mountRln(plugin2, RlnCommonConf(disableValidation: false))
++    await node.start()
++    defer:
++      await node.stop()
++    let secondValid = await node.wakuRelay.validateMessage(DefaultPubsubTopic, msg)
++    check:
++      node.wakuRelay.wakuValidators.len == 1
++      secondValid.isOk()
++      plugin1Calls == 1
++      plugin2Calls == 1
++
++  asyncTest "cancelling WakuNode start during Switch start stops AutonatService and clears acceptFuts":
++    privateAccess(Switch)
++    privateAccess(AutonatService)
++    let node = newTestWakuNode(
++      generateSecp256k1Key(),
++      bindIp = parseIpAddress("127.0.0.1"),
++      bindPort = Port(0),
++      quicEnabled = false,
++    )
++    let autonat = getAutonatService(crypto.newRng())
++    let blocker = BlockingStartService(
++      entered: newAsyncEvent(), release: newAsyncEvent(), blockOnce: true
++    )
++    node.switch.services.add(Service(autonat))
++    node.switch.services.add(Service(blocker))
++
++    let startFut = node.start()
++    let reached = await blocker.entered.wait().withTimeout(chronos.seconds(2))
++    check reached
++    startFut.cancelSoon()
++    await sleepAsync(chronos.milliseconds(20))
++    check not blocker.stoppedWhileStarting
++    blocker.release.fire()
++    let cancelDone = await allFutures(startFut).withTimeout(chronos.seconds(5))
++    check:
++      cancelDone
++      startFut.cancelled()
++      not blocker.stoppedWhileStarting
++      autonat.scheduleHandle.isNil()
++      node.switch.acceptFuts.len == 0
++      not node.started
++
++    await node.start()
++    await node.stop()
++    check:
++      autonat.scheduleHandle.isNil()
++      node.switch.acceptFuts.len == 0
++
++  asyncTest "StoreResume start returns promptly after stopWait closes storage":
++    privateAccess(StoreResume)
++    defer:
++      for path in ["lastonline.db", "lastonline.db-wal", "lastonline.db-shm"]:
++        if fileExists(path):
++          removeFile(path)
++    let node = newTestWakuNode(
++      generateSecp256k1Key(),
++      bindIp = parseIpAddress("127.0.0.1"),
++      bindPort = Port(0),
++      quicEnabled = false,
++    )
++    let resume = StoreResume.new(node.peerManager, nil, nil).expect("new store resume")
++    await resume.stopWait()
++    let restarted = await resume.start().withTimeout(chronos.seconds(2))
++    check:
++      restarted
++      resume.handle.isNil()
+diff --git a/tests/persistency/test_lifecycle.nim b/tests/persistency/test_lifecycle.nim
+index 6a702fc0..56dae8e0 100644
+--- a/tests/persistency/test_lifecycle.nim
++++ b/tests/persistency/test_lifecycle.nim
+@@ -1,11 +1,12 @@
+ {.used.}
+ 
+-import std/[os, times]
++import std/[os, strutils, times]
+ import chronos, results
+ import testutils/unittests
+ import brokers/[event_broker, request_broker]
+ import logos_delivery/waku/persistency/persistency
+ import logos_delivery/waku/persistency/backend_comm
++import logos_delivery/waku/common/databases/db_sqlite
+ 
+ proc payloadBytes(s: string): seq[byte] =
+   result = newSeq[byte](s.len)
+@@ -338,3 +339,177 @@ suite "Persistency lifecycle":
+     check:
+       exists.isOk()
+       exists.get().value
++
++  asyncTest "flush waits for queued PersistEvents to commit before returning":
++    let root = tmpRoot("flush")
++    defer:
++      removeDir(root)
++    let p = Persistency.new(root).get()
++    defer:
++      p.close()
++    let t = p.openJob("t").get()
++
++    var ops: seq[TxOp]
++    for i in 1'i64 .. 20:
++      ops.add(
++        TxOp(category: "msg", key: key("f", i), kind: txPut, payload: payloadBytes($i))
++      )
++    await t.persist(ops)
++    let flushed = await p.flush()
++    let exists = await t.exists("msg", key("f", 20'i64))
++    let cnt = await t.count("msg", prefixRange(key("f")))
++    check:
++      flushed.isOk()
++      exists.isOk()
++      exists.get()
++      cnt.isOk()
++      cnt.get() == 20
++
++  asyncTest "cancelled flush racing closeJob never crashes the storage worker":
++    let root = tmpRoot("flush-close-race")
++    defer:
++      removeDir(root)
++    let p = Persistency.new(root).get()
++    defer:
++      p.close()
++
++    for i in 0 ..< 15:
++      let id = "race" & $i
++      let t = p.openJob(id).get()
++      await t.persistPut("msg", key("r", i.int64), payloadBytes($i))
++      let flushFut = t.flush()
++      flushFut.cancelSoon()
++      p.closeJob(id)
++      let drained = await allFutures(flushFut).withTimeout(chronos.seconds(2))
++      check drained
++
++  asyncTest "flush fails on blocked WAL checkpoint or queued write failure and recovers on retry":
++    let root = tmpRoot("flush-errors")
++    defer:
++      removeDir(root)
++    let p = Persistency.new(root).get()
++    defer:
++      p.close()
++    let t = p.openJob("t").get()
++
++    await t.persistPut("msg", key("w", 1'i64), payloadBytes("init"))
++    let initFlush = await p.flush()
++    check initFlush.isOk()
++
++    # Pin a read snapshot so WAL checkpoint cannot advance past the next write.
++    let readerDb = SqliteDatabase.new(root / "t.db").expect("open reader db")
++    var readerOpen = true
++    defer:
++      if readerOpen:
++        let rbRes = readerDb.query("ROLLBACK;", NoopRowHandler)
++        check rbRes.isOk()
++        readerDb.close()
++    let beginRes = readerDb.query("BEGIN;", NoopRowHandler)
++    let readRes = readerDb.query("SELECT count(*) FROM kv;", NoopRowHandler)
++    check:
++      beginRes.isOk()
++      readRes.isOk()
++
++    await t.persistPut("msg", key("w", 2'i64), payloadBytes("blocked"))
++    let blockedFlush = await p.flush()
++    check blockedFlush.isErr()
++    if blockedFlush.isErr():
++      check "WAL checkpoint failed" in blockedFlush.error().msg
++
++    let commitRes = readerDb.query("COMMIT;", NoopRowHandler)
++    check commitRes.isOk()
++    readerDb.close()
++    readerOpen = false
++
++    let recoveredFlush = await p.flush()
++    check recoveredFlush.isOk()
++
++    # Force an applyOps failure via trigger; flush stays failed on retry.
++    let trigDb = SqliteDatabase.new(root / "t.db").expect("open trigger db")
++    defer:
++      trigDb.close()
++    let createTrig = trigDb.query(
++      "CREATE TRIGGER fail_kv_insert BEFORE INSERT ON kv BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
++      NoopRowHandler,
++    )
++    check createTrig.isOk()
++
++    await t.persistPut("msg", key("w", 3'i64), payloadBytes("fails"))
++    let writeErrFlush = await p.flush()
++    let dropTrig = trigDb.query("DROP TRIGGER fail_kv_insert;", NoopRowHandler)
++    let retryAfterWriteErr = await p.flush()
++    check:
++      writeErrFlush.isErr()
++      dropTrig.isOk()
++      retryAfterWriteErr.isErr()
++    if writeErrFlush.isErr():
++      check "queued persistence write failed" in writeErrFlush.error().msg
++    if retryAfterWriteErr.isErr():
++      check "queued persistence write failed" in retryAfterWriteErr.error().msg
++
++  asyncTest "flush reports dropped PersistEvent writes on MT ring overflow":
++    let root = tmpRoot("flush-overflow")
++    defer:
++      removeDir(root)
++    let p = Persistency.new(root).get()
++    defer:
++      p.close()
++    let t = p.openJob("t").get()
++
++    await t.persistPut("msg", key("o", 0'i64), payloadBytes("init"))
++    let initFlush = await p.flush()
++    check initFlush.isOk()
++
++    # Hold a write lock so the worker blocks and overflows the 256-slot ring.
++    let blockerDb = SqliteDatabase.new(root / "t.db").expect("open blocker db")
++    var blockerOpen = true
++    defer:
++      if blockerOpen:
++        let rbRes = blockerDb.query("ROLLBACK;", NoopRowHandler)
++        check rbRes.isOk()
++        blockerDb.close()
++    let lockRes = blockerDb.query("BEGIN IMMEDIATE;", NoopRowHandler)
++    check lockRes.isOk()
++
++    for i in 1'i64 .. 320:
++      await t.persistPut("msg", key("o", i), payloadBytes($i))
++
++    let unlockRes = blockerDb.query("ROLLBACK;", NoopRowHandler)
++    check unlockRes.isOk()
++    blockerDb.close()
++    blockerOpen = false
++
++    let overflowFlush = await p.flush()
++    check overflowFlush.isErr()
++    if overflowFlush.isErr():
++      check "queued persistence write failed" in overflowFlush.error().msg
++
++  when defined(linux):
++    test "repeated openJob and closeJob cycles do not leak broker shared memory":
++      proc currentRssKb(): int =
++        for line in readFile("/proc/self/status").splitLines():
++          if line.startsWith("VmRSS:"):
++            return line.splitWhitespace()[1].parseInt()
++        return 0
++
++      let root = tmpRoot("rss-leak")
++      defer:
++        removeDir(root)
++      let p = Persistency.new(root).get()
++      defer:
++        p.close()
++
++      # Warm one job so one-time broker/SQLite allocations sit in baseline RSS.
++      let warm = p.openJob("warm")
++      check warm.isOk()
++      p.closeJob("warm")
++      let rssBeforeKb = currentRssKb()
++
++      for i in 0 ..< 6:
++        let id = "mem" & $i
++        let opened = p.openJob(id)
++        check opened.isOk()
++        p.closeJob(id)
++
++      let rssAfterKb = currentRssKb()
++      check rssAfterKb - rssBeforeKb < 60_000
+diff --git a/tests/test_waku_metadata.nim b/tests/test_waku_metadata.nim
+index 57065e06..0d17b035 100644
+--- a/tests/test_waku_metadata.nim
++++ b/tests/test_waku_metadata.nim
+@@ -8,8 +8,11 @@ import
+   libp2p/switch,
+   libp2p/peerId,
+   libp2p/crypto/crypto,
++  libp2p/protocols/protocol,
++  libp2p/stream/connection,
+   eth/common/keys,
+-  eth/p2p/discoveryv5/enr
++  eth/p2p/discoveryv5/enr,
++  brokers/broker_context
+ import
+   logos_delivery/waku/[
+     waku_node,
+@@ -275,6 +278,49 @@ procSuite "Waku Metadata Protocol":
+         .selectPeer(WakuLightPushCodec, Opt.some(PubsubTopic("/waku/2/rs/10/1")))
+         .isSome()
+ 
++  asyncTest "cancelled request resets stalled stream without waiting for EOF":
++    let
++      requestSeen = newAsyncEvent()
++      release = newAsyncEvent()
++
++    proc hold(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
++      try:
++        discard await conn.readLp(1024)
++      except LPStreamError:
++        return
++      requestSeen.fire()
++      await release.wait()
++      await conn.close()
++
++    var stalledNode, clientNode: WakuNode
++    lockNewGlobalBrokerContext:
++      stalledNode = newTestWakuNode(generateSecp256k1Key(), clusterId = 10)
++    lockNewGlobalBrokerContext:
++      clientNode = newTestWakuNode(generateSecp256k1Key(), clusterId = 10)
++    stalledNode.switch.mount(
++      LPProtocol.new(codecs = @[WakuMetadataCodec], handler = hold)
++    )
++    require clientNode.mountMetadata(10, @[]).isOk()
++    await allFutures(stalledNode.start(), clientNode.start())
++    defer:
++      release.fire()
++      await allFutures(stalledNode.stop(), clientNode.stop())
++
++    let connOpt = await clientNode.peerManager.dialPeer(
++      stalledNode.switch.peerInfo.toRemotePeerInfo(), WakuMetadataCodec
++    )
++    require connOpt.isSome()
++
++    let reqFut = clientNode.wakuMetadata.request(connOpt.get())
++    let seen = await requestSeen.wait().withTimeout(chronos.seconds(5))
++    check seen
++
++    reqFut.cancelSoon()
++    let finished = await reqFut.join().withTimeout(chronos.seconds(2))
++    check:
++      finished
++      reqFut.cancelled()
++
+ suite "Waku Metadata - shards on the wire":
+   test "the decoder reads the shards of each writer":
+     # Cluster 1 and shards 0 and 5, in four forms.
+diff --git a/tests/waku_discovery/test_external_service_discovery.nim b/tests/waku_discovery/test_external_service_discovery.nim
+index 31bdc9a5..2bc814b5 100644
+--- a/tests/waku_discovery/test_external_service_discovery.nim
++++ b/tests/waku_discovery/test_external_service_discovery.nim
+@@ -977,3 +977,75 @@ suite "ExternalServiceDiscovery":
+     check fake.interestTaken.load() == 0
+ 
+     check (await iface.stopDiscovery()).isOk()
++
++  when defined(linux):
++    asyncTest "repeated start and stop cycles do not leak worker file descriptors or memory":
++      proc openFdCount(): int =
++        var count = 0
++        for _ in walkDir("/proc/self/fd", relative = true):
++          count.inc()
++        return count
++
++      proc currentRssKb(): int =
++        for line in readFile("/proc/self/status").splitLines():
++          if line.startsWith("VmRSS:"):
++            return line.splitWhitespace()[1].parseInt()
++        return 0
++
++      let backend = ExternalServiceDiscovery.create(0)
++      let ctx = globalBrokerContext()
++      let setRes = await SetServiceDiscoveryPlugin.request(ctx, fakePlugin())
++      check setRes.isOk()
++
++      let iface: IPeerDiscovery = backend
++      # Warm one cycle so one-time broker/thread init FDs and arenas are in baseline.
++      let warmStart = await iface.startDiscovery()
++      let unadvertisedStop = await iface.stopAdvertising("service:/never-advertised")
++      let warmStop = await iface.stopDiscovery()
++      check:
++        warmStart.isOk()
++        unadvertisedStop.isOk()
++        fake.stopAdvertCalls.load() == 0
++        warmStop.isOk()
++      let fdsBefore = openFdCount()
++      let rssBeforeKb = currentRssKb()
++
++      for _ in 0 ..< 8:
++        let started = await iface.startDiscovery()
++        let stopped = await iface.stopDiscovery()
++        check:
++          started.isOk()
++          stopped.isOk()
++
++      let fdsAfter = openFdCount()
++      let rssAfterKb = currentRssKb()
++      check:
++        fdsAfter <= fdsBefore
++        rssAfterKb - rssBeforeKb < 25_000
++
++  asyncTest "cancelling startDiscovery during slow plugin start stops the plugin on worker exit":
++    let backend = ExternalServiceDiscovery.create(0)
++    let ctx = globalBrokerContext()
++    let setRes = await SetServiceDiscoveryPlugin.request(ctx, fakePlugin())
++    check setRes.isOk()
++
++    fake.startDelayMs.store(300)
++    defer:
++      fake.startDelayMs.store(0)
++
++    let startFut = backend.startDiscoveryCancellable()
++    await sleepAsync(chronos.milliseconds(50))
++    startFut.cancelSoon()
++    let finished = await allFutures(startFut).withTimeout(chronos.seconds(5))
++    check:
++      finished
++      not fake.started.load()
++
++    fake.startDelayMs.store(0)
++    let iface: IPeerDiscovery = backend
++    let restartRes = await iface.startDiscovery()
++    let stopRes = await iface.stopDiscovery()
++    check:
++      restartRes.isOk()
++      stopRes.isOk()
++      not fake.started.load()
+diff --git a/tests/waku_discv5/test_waku_discv5.nim b/tests/waku_discv5/test_waku_discv5.nim
+index 01fe017c..c5357b5c 100644
+--- a/tests/waku_discv5/test_waku_discv5.nim
++++ b/tests/waku_discv5/test_waku_discv5.nim
+@@ -11,10 +11,12 @@ import
+   eth/p2p/discoveryv5/enr as ethEnr,
+   libp2p/crypto/secp
+ 
++import std/importutils
+ import
+   logos_delivery/waku/[
+     waku_core/codecs,
+     waku_enr,
++    discovery/discv5_peer_discovery,
+     discovery/waku_discv5,
+     net/auto_port,
+     net/net_config,
+@@ -596,3 +598,36 @@ suite "Waku Discovery v5":
+         not waku.node.peerManager.switch.peerStore.peers().anyIt(
+           it.enr.isSome() and it.enr.get().toUri() == invalidEnr
+         )
++
++    asyncTest "Discv5PeerDiscovery stops searchLoop and keeps added bootstrap ENRs across restart":
++      privateAccess(WakuDiscoveryV5)
++      var confBuilder = defaultTestWakuConfBuilder()
++      confBuilder.discv5Conf.withEnabled(true)
++      confBuilder.discv5Conf.withUdpPort(Port(0))
++      let conf = confBuilder.build().valueOr:
++        raiseAssert error
++
++      let waku = (await Waku.new(conf)).valueOr:
++        raiseAssert error
++      let startRes = await waku.start()
++      require startRes.isOk()
++      defer:
++        let stopRes = await waku.stop()
++        check stopRes.isOk()
++
++      let addRes = await waku.discv5Discovery.addBootstrapEntries(@[validEnr])
++      check addRes.isOk()
++      let firstLoop = waku.wakuDiscv5.searchLoopHandle
++      check not firstLoop.isNil()
++
++      let stopDiscRes = await waku.discv5Discovery.stopDiscovery()
++      check:
++        stopDiscRes.isOk()
++        firstLoop.finished()
++
++      let restartDiscRes = await waku.discv5Discovery.startDiscovery()
++      check:
++        restartDiscRes.isOk()
++        waku.discv5Discovery.inner.protocol.bootstrapRecords.anyIt(
++          it.toUri() == validEnr
++        )
+diff --git a/tests/waku_filter_v2/test_waku_client.nim b/tests/waku_filter_v2/test_waku_client.nim
+index be558c24..e2b1f9ed 100644
+--- a/tests/waku_filter_v2/test_waku_client.nim
++++ b/tests/waku_filter_v2/test_waku_client.nim
+@@ -2644,3 +2644,99 @@ suite "Waku Filter - End to End":
+           ]
+         )
+       ).allIt(not it.read())
++
++    asyncTest "cancelled subscribe resets stalled stream without waiting for EOF":
++      let requestSeen = newAsyncEvent()
++      let release = newAsyncEvent()
++
++      proc hold(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
++        try:
++          discard await conn.readLp(DefaultMaxSubscribeResponseSize)
++        except LPStreamError:
++          return
++        requestSeen.fire()
++        await release.wait()
++        await conn.close()
++
++      let silentSwitch = newStandardSwitch()
++      let silentClientSwitch = newStandardSwitch()
++      silentSwitch.mount(
++        LPProtocol.new(codecs = @[WakuFilterSubscribeCodec], handler = hold)
++      )
++      let silentClient = await newTestWakuFilterClient(silentClientSwitch)
++      await allFutures(silentSwitch.start(), silentClientSwitch.start())
++      defer:
++        release.fire()
++        await allFutures(
++          silentClient.stop(), silentSwitch.stop(), silentClientSwitch.stop()
++        )
++
++      let subFut = silentClient.subscribe(
++        silentSwitch.peerInfo.toRemotePeerInfo(), pubsubTopic, contentTopicSeq
++      )
++      let seen = await requestSeen.wait().withTimeout(FUTURE_TIMEOUT)
++      check seen
++
++      subFut.cancelSoon()
++      let finished = await subFut.join().withTimeout(chronos.seconds(2))
++      check:
++        finished
++        subFut.cancelled()
++
++    asyncTest "cancelled timed ping resets stalled stream without leaking request":
++      let requestSeen = newAsyncEvent()
++      let streamClosed = newAsyncEvent()
++
++      proc holdPing(
++          conn: Connection, proto: string
++      ) {.async: (raises: [CancelledError]).} =
++        try:
++          discard await conn.readLp(DefaultMaxSubscribeResponseSize)
++          requestSeen.fire()
++          var b = newSeq[byte](1)
++          discard await conn.readOnce(addr b[0], 1)
++        except LPStreamError:
++          discard
++        streamClosed.fire()
++        await conn.close()
++
++      let silentSwitch = newStandardSwitch()
++      let silentClientSwitch = newStandardSwitch()
++      silentSwitch.mount(
++        LPProtocol.new(codecs = @[WakuFilterSubscribeCodec], handler = holdPing)
++      )
++      let silentClient = await newTestWakuFilterClient(silentClientSwitch)
++      await allFutures(silentSwitch.start(), silentClientSwitch.start())
++      defer:
++        await allFutures(
++          silentClient.stop(), silentSwitch.stop(), silentClientSwitch.stop()
++        )
++
++      let pingFut = silentClient.ping(
++        silentSwitch.peerInfo.toRemotePeerInfo(), timeout = chronos.seconds(30)
++      )
++      check await requestSeen.wait().withTimeout(FUTURE_TIMEOUT)
++
++      await pingFut.cancelAndWait()
++      check await streamClosed.wait().withTimeout(chronos.seconds(3))
++
++    asyncTest "closing push stream before payload does not count decode failure":
++      let
++        peerSwitch = newStandardSwitch()
++        pushClientSwitch = newStandardSwitch()
++        pushClient = await newTestWakuFilterClient(pushClientSwitch)
++      await allFutures(peerSwitch.start(), pushClientSwitch.start())
++      defer:
++        await allFutures(pushClient.stop(), peerSwitch.stop(), pushClientSwitch.stop())
++
++      logos_delivery_filter_errors.inc(0, labelValues = [decodeRpcFailure])
++      let errorsBefore = logos_delivery_filter_errors.value([decodeRpcFailure])
++      let stream = await peerSwitch.dial(
++        pushClientSwitch.peerInfo.peerId, pushClientSwitch.peerInfo.addrs,
++        WakuFilterPushCodec,
++      )
++      await stream.close()
++      checkUntilTimeout:
++        stream.closed
++      let errorsAfter = logos_delivery_filter_errors.value([decodeRpcFailure])
++      check errorsAfter == errorsBefore
+diff --git a/tests/waku_filter_v2/test_waku_filter_dos_protection.nim b/tests/waku_filter_v2/test_waku_filter_dos_protection.nim
+index b5ed4462..853ebd8d 100644
+--- a/tests/waku_filter_v2/test_waku_filter_dos_protection.nim
++++ b/tests/waku_filter_v2/test_waku_filter_dos_protection.nim
+@@ -125,7 +125,8 @@ suite "Waku Filter - DOS protection":
+     # Avoid using tiny sleeps to control refill behavior: CI scheduling can
+     # oversleep and mint additional tokens. Instead, issue a small burst of
+     # subscribe requests and require at least one TOO_MANY_REQUESTS.
+-    var c1SubscribeFutures = newSeq[Future[FilterSubscribeResult]]()
++    var c1SubscribeFutures =
++      newSeq[Future[FilterSubscribeResult].Raising([CancelledError])]()
+     for i in 0 ..< 6:
+       c1SubscribeFutures.add(
+         client1.wakuFilterClient.subscribe(
+@@ -147,7 +148,8 @@ suite "Waku Filter - DOS protection":
+     check (await client2.subscribe(serverRemotePeerInfo, pubsubTopic, contentTopicSeq)) ==
+       Opt.none(FilterSubscribeErrorKind)
+ 
+-    var c2SubscribeFutures = newSeq[Future[FilterSubscribeResult]]()
++    var c2SubscribeFutures =
++      newSeq[Future[FilterSubscribeResult].Raising([CancelledError])]()
+     for i in 0 ..< 6:
+       c2SubscribeFutures.add(
+         client2.wakuFilterClient.subscribe(
+@@ -212,7 +214,7 @@ suite "Waku Filter - DOS protection":
+     # CI can oversleep / schedule slowly, which can mint extra tokens between
+     # requests. To make the test robust, issue a small burst of pings and
+     # require at least one TOO_MANY_REQUESTS response.
+-    var pingFutures = newSeq[Future[FilterSubscribeResult]]()
++    var pingFutures = newSeq[Future[FilterSubscribeResult].Raising([CancelledError])]()
+     for i in 0 ..< 9:
+       pingFutures.add(client1.wakuFilterClient.ping(serverRemotePeerInfo))
+ 
+diff --git a/tests/waku_kademlia/test_waku_kademlia.nim b/tests/waku_kademlia/test_waku_kademlia.nim
+index 2c43984f..4ec821be 100644
+--- a/tests/waku_kademlia/test_waku_kademlia.nim
++++ b/tests/waku_kademlia/test_waku_kademlia.nim
+@@ -45,6 +45,22 @@ suite "Waku Kademlia service discovery":
+     await wk.stop()
+     await switch.stop()
+ 
++  asyncTest "stop cancels random lookup loop promptly without waiting for grace timeout":
++    let
++      switch = newTestSwitch()
++      wk = kad_utils.newTestKademlia(
++        switch, randomLookupInterval = chronos.milliseconds(20)
++      )
++    await switch.start()
++    await wk.start()
++    await sleepAsync(chronos.milliseconds(60))
++
++    let stopStart = Moment.now()
++    await wk.stop()
++    let elapsed = Moment.now() - stopStart
++    await switch.stop()
++    check elapsed < chronos.seconds(2)
++
+   proc deliveryPayload(caps: CapabilitiesBitfield): seq[byte] =
+     ## A `/logos/delivery` payload of cluster 0 with no shards.
+     cast[seq[byte]](base64.encode(@[AdvertFormatVersion, 0'u8, 0'u8, byte(caps)]))
+diff --git a/tests/waku_lightpush/test_client.nim b/tests/waku_lightpush/test_client.nim
+index 48fdba4d..e196276f 100644
+--- a/tests/waku_lightpush/test_client.nim
++++ b/tests/waku_lightpush/test_client.nim
+@@ -474,6 +474,43 @@ suite "Waku Lightpush Client - response size":
+ 
+     await allFutures(clientSwitch.stop(), serverSwitch.stop())
+ 
++  asyncTest "cancelled publish resets stalled stream without waiting for EOF":
++    let
++      serverSwitch = newTestSwitch()
++      clientSwitch = newTestSwitch()
++      requestSeen = newAsyncEvent()
++      release = newAsyncEvent()
++
++    proc hold(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
++      try:
++        discard await conn.readLp(int(DefaultMaxWakuMessageSize) * 2)
++      except LPStreamError:
++        return
++      requestSeen.fire()
++      await release.wait()
++      await conn.close()
++
++    serverSwitch.mount(LPProtocol.new(codecs = @[WakuLightPushCodec], handler = hold))
++    let client = newTestWakuLightpushClient(clientSwitch)
++    await allFutures(serverSwitch.start(), clientSwitch.start())
++    defer:
++      release.fire()
++      await allFutures(clientSwitch.stop(), serverSwitch.stop())
++
++    let pubFut = client.publish(
++      Opt.some(DefaultPubsubTopic),
++      fakeWakuMessage(),
++      serverSwitch.peerInfo.toRemotePeerInfo(),
++    )
++    let seen = await requestSeen.wait().withTimeout(FUTURE_TIMEOUT)
++    check seen
++
++    pubFut.cancelSoon()
++    let finished = await pubFut.join().withTimeout(chronos.seconds(2))
++    check:
++      finished
++      pubFut.cancelled()
++
+ suite "Waku Lightpush error status":
+   proc codeOfReply(code: LightPushStatusCode, desc: string): PublishLocalErrorCode =
+     let reply =
+diff --git a/tests/waku_store/test_client.nim b/tests/waku_store/test_client.nim
+index 8556b029..0db76024 100644
+--- a/tests/waku_store/test_client.nim
++++ b/tests/waku_store/test_client.nim
+@@ -4,14 +4,16 @@ import results, std/[sets, sequtils], testutils/unittests, chronos, libp2p/crypt
+ 
+ import
+   logos_delivery/waku/[
++    node/delivery_dialer,
+     node/peer_manager,
++    waku_node,
+     waku_core,
+     waku_store,
+     waku_store/client,
+     waku_store/rpc_codec,
+     common/paging,
+   ],
+-  ../testlib/[wakucore, testasync, futures, fake_tcp_server],
++  ../testlib/[wakucore, wakunode, testasync, futures, fake_tcp_server],
+   ./store_utils
+ 
+ type FakeStore = ref object ## A store node that counts its queries.
+@@ -822,3 +824,63 @@ suite "Store Client - response size":
+       fits.isOk()
+ 
+     await allFutures(clientSwitch.stop(), serverSwitch.stop())
++
++suite "Store Client aborted dial backoff":
++  asyncTest "queryToAny skips failure backoff when dials are aborted":
++    let store = await newFakeStore()
++    let clientNode = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
++    clientNode.mountStoreClient()
++    clientNode.wakuStoreClient.failedPeerInitialBackoff = chronos.minutes(5)
++    await clientNode.start()
++    defer:
++      await allFutures(clientNode.stop(), store.switch.stop())
++
++    clientNode.switch.addStorePeer(store)
++    clientNode.switch.abortDials()
++    let abortedRes =
++      await clientNode.wakuStoreClient.queryToAny(StoreQueryRequest(includeData: false))
++    check:
++      abortedRes.isErr()
++      abortedRes.error.kind == ErrorCode.PEER_DIAL_FAILURE
++
++    # An aborted dial must not record a 5 minute backoff against this peer.
++    clientNode.switch.resumeDials()
++    let resumedRes =
++      await clientNode.wakuStoreClient.queryToAny(StoreQueryRequest(includeData: false))
++    check:
++      resumedRes.isOk()
++      store.queries == 1
++
++  asyncTest "cancelled query resets stalled store stream promptly":
++    let
++      stalledServer = newTestSwitch()
++      requestSeen = newAsyncEvent()
++      streamClosed = newAsyncEvent()
++    proc stall(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
++      try:
++        discard await conn.readLp(DefaultMaxQuerySize)
++        requestSeen.fire()
++        var buf = newSeq[byte](1)
++        discard await conn.readOnce(addr buf[0], 1)
++      except LPStreamError:
++        discard
++      streamClosed.fire()
++      await conn.close()
++
++    stalledServer.mount(LPProtocol.new(codecs = @[WakuStoreCodec], handler = stall))
++    let clientNode = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
++    clientNode.mountStoreClient()
++    await allFutures(stalledServer.start(), clientNode.start())
++    defer:
++      await allFutures(clientNode.stop(), stalledServer.stop())
++
++    let peerInfo = stalledServer.peerInfo.toRemotePeerInfo()
++    peerInfo.protocols = @[WakuStoreCodec]
++    clientNode.switch.peerStore.addPeer(peerInfo)
++
++    let query =
++      clientNode.wakuStoreClient.queryToAny(StoreQueryRequest(includeData: false))
++    check await requestSeen.wait().withTimeout(chronos.seconds(5))
++
++    await query.cancelAndWait()
++    check await streamClosed.wait().withTimeout(chronos.seconds(5))
+-- 
+2.43.0
+

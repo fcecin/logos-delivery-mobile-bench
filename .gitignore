@@ -1,0 +1,18 @@
+# Build outputs and caches
+build/
+nimcache*/
+__pycache__/
+*.pyc
+*.apk
+*.so
+*.a
+*.o
+*.dSYM/
+debug.keystore
+service_node
+emu.pid
+emu.pcap
+unused.pcap
+.DS_Store
+logos-delivery/
+ios-results/

@@ -1,0 +1,129 @@
+[
+  {
+    "scenario": "s1a_pause_no_discv5",
+    "uid": 10192,
+    "discv5": false,
+    "pause_reply_ret": 0,
+    "race_disconnected_minus_reply_ms": -26,
+    "srv_disc_sec": 0.128,
+    "leaked_during_pause": 0,
+    "backfill_sec": 66.45,
+    "gap1_source": "history",
+    "gap2_source": "history",
+    "uid_quiet_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 0,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 0,
+      "total_bytes": 0
+    },
+    "pcap_quiet": {
+      "counts": {
+        "total": 43,
+        "service_tcp": 0,
+        "service_udp": 33,
+        "dns_one_one_one_one": 4,
+        "dns_other": 0,
+        "udp_other": 1,
+        "tcp_other": 4
+      },
+      "dns_targets": {
+        "1.1.1.1:53(one.one.one.one)": 2,
+        "reply:1.1.1.1:53(one.one.one.one)": 2
+      },
+      "service_endpoints": {
+        "udp:192.168.0.104:60001->10.0.2.16:57090": 17,
+        "udp:10.0.2.16:57090->192.168.0.104:60001": 16
+      },
+      "udp_other_top": {
+        "10.0.2.16:58463->10.0.2.2:5351": 1
+      }
+    }
+  },
+  {
+    "scenario": "s1b_pause_default_discv5",
+    "uid": 10192,
+    "discv5": null,
+    "pause_reply_ret": 0,
+    "race_disconnected_minus_reply_ms": -53,
+    "srv_disc_sec": 0.277,
+    "leaked_during_pause": 0,
+    "backfill_sec": 67.33,
+    "gap1_source": "history",
+    "gap2_source": "history",
+    "uid_quiet_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 0,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 0,
+      "total_bytes": 0
+    },
+    "pcap_quiet": {
+      "counts": {
+        "total": 7,
+        "service_tcp": 0,
+        "service_udp": 0,
+        "dns_one_one_one_one": 4,
+        "dns_other": 0,
+        "udp_other": 1,
+        "tcp_other": 0
+      },
+      "dns_targets": {
+        "1.1.1.1:53(one.one.one.one)": 2,
+        "reply:1.1.1.1:53(one.one.one.one)": 2
+      },
+      "service_endpoints": {},
+      "udp_other_top": {
+        "10.0.2.16:33229->10.0.2.2:5351": 1
+      }
+    }
+  },
+  {
+    "scenario": "s1c_pause_discv5_on",
+    "uid": 10192,
+    "discv5": true,
+    "pause_reply_ret": 0,
+    "race_disconnected_minus_reply_ms": -20,
+    "srv_disc_sec": 0.112,
+    "leaked_during_pause": 0,
+    "backfill_sec": 66.24,
+    "gap1_source": "history",
+    "gap2_source": "history",
+    "uid_quiet_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 0,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 0,
+      "total_bytes": 0
+    },
+    "pcap_quiet": {
+      "counts": {
+        "total": 20,
+        "service_tcp": 0,
+        "service_udp": 0,
+        "dns_one_one_one_one": 4,
+        "dns_other": 0,
+        "udp_other": 4,
+        "tcp_other": 8
+      },
+      "dns_targets": {
+        "1.1.1.1:53(one.one.one.one)": 2,
+        "reply:1.1.1.1:53(one.one.one.one)": 2
+      },
+      "service_endpoints": {},
+      "udp_other_top": {
+        "10.0.2.16:50109->10.0.2.2:9000": 3,
+        "10.0.2.16:54186->10.0.2.2:5351": 1
+      }
+    }
+  }
+]

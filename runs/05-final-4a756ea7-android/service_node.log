@@ -1,0 +1,121 @@
+NTC 2026-12-29 08:25:58.219-03:00 No node key provided, generated a new one; identity will not persist across restarts topics="waku conf builder" tid=3361246
+INF 2026-12-29 08:25:58.219-03:00 Sharding configuration:                    topics="waku conf builder" tid=3361246 shardingConf="(kind: AutoSharding, shards: [0])" subscribeShards=[0]
+INF 2026-12-29 08:25:58.219-03:00 Configuration: Enabled protocols           topics="waku conf" tid=3361246 relay=true rlnRelay=false store=true filter=true lightPush=true peerExchange=true rendezvous=true
+INF 2026-12-29 08:25:58.219-03:00 Configuration. Network                     topics="waku conf" tid=3361246 cluster=3
+INF 2026-12-29 08:25:58.219-03:00 Setting up storage                         tid=3361246
+INF 2026-12-29 08:25:58.219-03:00 Initializing node                          tid=3361246
+INF 2026-12-29 08:25:58.219-03:00 Initializing networking                    tid=3361246 addrs="@[/ip4/0.0.0.0/tcp/60000, /ip4/0.0.0.0/udp/60001/quic-v1]"
+INF 2026-12-29 08:25:58.219-03:00 Mounting protocols                         tid=3361246
+INF 2026-12-29 08:25:58.219-03:00 Created WakuMetadata protocol              topics="waku node" tid=3361246 clusterId=3 shards=[]
+INF 2026-12-29 08:25:58.220-03:00 starting message store's sqlite database migration topics="waku archive migration" tid=3361246
+INF 2026-12-29 08:25:58.220-03:00 database schema is outdated                topics="sqlite" tid=3361246 userVersion=0 targetVersion=10
+INF 2026-12-29 08:25:58.222-03:00 finished message store's sqlite database migration topics="waku archive migration" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 mounting waku store protocol               topics="waku node store api" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 mounting store client                      topics="waku node store api" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 Mounting auto sharding                     topics="waku node" tid=3361246 clusterId=3 shards=[0]
+INF 2026-12-29 08:25:58.222-03:00 mounting relay protocol                    topics="waku node relay api" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 Mounting rendezvous discovery protocol     topics="waku node" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 Waku rendezvous initialized                topics="waku node" tid=3361246 clusterId=3 shards="[0]" capabilities="[Relay, Store, Filter, Lightpush]" wakuPeerRecord="(peerId: 16Uiu2...nF7eFr, seqNo: 1798543558, addresses: [/ip4/0.0.0.0/tcp/60000, /ip4/0.0.0.0/udp/60001/quic-v1], mixKey: , deliveryAdvert: [65, 81, 65, 68, 68, 119, 61, 61])"
+INF 2026-12-29 08:25:58.222-03:00 Mounting rendezvous client                 topics="waku node" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 Waku rendezvous client initialized         topics="waku node" tid=3361246 clusterId=3
+INF 2026-12-29 08:25:58.222-03:00 mounting libp2p ping protocol              topics="waku node ping api" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 No RLN backend configured; RLN is off      tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 mounting light push                        topics="waku node lightpush api" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 mounting lightpush with relay              topics="waku node lightpush api" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 mounting legacy light push                 topics="waku node lightpush api" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 mounting legacy lightpush with relay       topics="waku node lightpush api" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 mounting light push client                 topics="waku node lightpush api" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 mounting legacy light push client          topics="waku node lightpush api" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 mounting filter protocol                   topics="waku node filter api" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 Starting filter protocol                   topics="waku filter" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 mounting filter client                     topics="waku node filter api" tid=3361246
+INF 2026-12-29 08:25:58.222-03:00 mounting waku peer exchange                topics="waku node peerexchange api" tid=3361246
+INF 2026-12-29 08:25:58.223-03:00 mounting waku peer exchange client         topics="waku node peerexchange api" tid=3361246
+INF 2026-12-29 08:25:58.223-03:00 No external callbacks to be set            topics="wakunode waku" tid=3361246
+INF 2026-12-29 08:25:58.223-03:00 Messaging API settings                     topics="logosdelivery" tid=3361246 reliability=true anonymityLevel=None rateLimitEnabled=false rateLimitEpochPeriodSec=600 rateLimitMessagesPerEpoch=1 maxSendsInFlight=50 backfillEnabled=true backfillRequestTimeout=10s
+INF 2026-12-29 08:25:58.223-03:00 Retrieve dynamic bootstrap nodes           topics="wakunode waku" tid=3361246
+INF 2026-12-29 08:25:58.223-03:00 No RLN backend configured; RLN is off      tid=3361246
+INF 2026-12-29 08:25:58.223-03:00 Running nwaku node                         tid=3361246 version=n/a
+INF 2026-12-29 08:25:58.223-03:00 Starting Waku node                         topics="waku node" tid=3361246 version=n/a
+INF 2026-12-29 08:25:58.223-03:00 Waku rendezvous client started             topics="waku rendezvous client" tid=3361246
+INF 2026-12-29 08:25:58.223-03:00 Starting switch for peer                   topics="libp2p switch" tid=3361246 peerInfo="(peerId: 16Uiu2HAkvgn8xVh6bqbjELRavU135Y7wqwqhUAMuiwafEunF7eFr, listenAddrs: [/ip4/0.0.0.0/tcp/60000, /ip4/0.0.0.0/udp/60001/quic-v1], addrs: [], protocols: [/ipfs/id/1.0.0, /libp2p/autonat/1.0.0, /libp2p/circuit/relay/0.2.0/hop, /vac/waku/metadata/1.0.0, /vac/waku/store-query/3.0.0, /vac/waku/relay/2.0.0, /vac/waku/rendezvous/1.0.0, /ipfs/ping/1.0.0, /vac/waku/lightpush/3.0.0, /vac/waku/lightpush/2.0.0-beta1, /vac/waku/filter-subscribe/2.0.0-beta1, /vac/waku/filter-push/2.0.0-beta1, /vac/waku/peer-exchange/2.0.0-alpha1], protoVersion: , agentVersion: logos-delivery-(unknown))"
+INF 2026-12-29 08:25:58.223-03:00 AutoNAT service started                    topics="libp2p autonat" tid=3361246
+INF 2026-12-29 08:25:58.223-03:00 TCP transport started                      topics="libp2p tcp" tid=3361246 addresses=[/ip4/0.0.0.0/tcp/60000]
+INF 2026-12-29 08:25:58.224-03:00 QUIC transport started                     topics="libp2p quic" tid=3361246 addresses=[/ip4/0.0.0.0/udp/60001/quic-v1]
+INF 2026-12-29 08:25:58.224-03:00 Transport connection acceptance started    topics="libp2p switch" tid=3361246 addresses=[/ip4/0.0.0.0/tcp/60000]
+INF 2026-12-29 08:25:58.224-03:00 Transport connection acceptance started    topics="libp2p switch" tid=3361246 addresses=[/ip4/0.0.0.0/udp/60001/quic-v1]
+INF 2026-12-29 08:25:58.224-03:00 Circuit relay service started              topics="libp2p relay" tid=3361246 protocols="[/libp2p/circuit/relay/0.2.0/hop]"
+INF 2026-12-29 08:25:58.224-03:00 start                                      topics="waku relay" tid=3361246
+INF 2026-12-29 08:25:58.224-03:00 gossipsub start                            topics="libp2p gossipsub" tid=3361246
+INF 2026-12-29 08:25:58.224-03:00 Rendezvous service started                 topics="waku rendezvous" tid=3361246
+INF 2026-12-29 08:25:58.224-03:00 Waku rendezvous discovery started          topics="waku rendezvous" tid=3361246
+INF 2026-12-29 08:25:58.224-03:00 Libp2p node started                        topics="libp2p switch" tid=3361246 peerId=16Uiu2...nF7eFr listenAddresses="[/ip4/0.0.0.0/tcp/60000, /ip4/0.0.0.0/udp/60001/quic-v1]" announcedAddresses="[/ip4/192.168.0.104/tcp/60000, /ip4/192.168.0.104/udp/60001/quic-v1]" protocols="[/ipfs/id/1.0.0, /libp2p/autonat/1.0.0, /libp2p/circuit/relay/0.2.0/hop, /vac/waku/metadata/1.0.0, /vac/waku/store-query/3.0.0, /vac/waku/relay/2.0.0, /vac/waku/rendezvous/1.0.0, /ipfs/ping/1.0.0, /vac/waku/lightpush/3.0.0, /vac/waku/lightpush/2.0.0-beta1, /vac/waku/filter-subscribe/2.0.0-beta1, /vac/waku/filter-push/2.0.0-beta1, /vac/waku/peer-exchange/2.0.0-alpha1]" transports=2 services=1
+INF 2026-12-29 08:25:58.224-03:00 Announced addresses resolved               topics="waku node" tid=3361246 addrs="@[/ip4/192.168.0.104/tcp/60000, /ip4/192.168.0.104/udp/60001/quic-v1]"
+INF 2026-12-29 08:25:58.225-03:00 Node started successfully                  topics="waku node" tid=3361246
+INF 2026-12-29 08:25:58.225-03:00 Relay peer connections                     topics="waku node peer_manager" tid=3361246 inRelayConns=0/50 outRelayConns=0/25 totalConnections=0/150 notConnectedPeers=0 outsideBackoffPeers=0
+NTC 2026-12-29 08:25:58.225-03:00 ENR carries no reachable host, so peers cannot dial this node. Set --nat, --ext-ip, --dns4-domain-name or --ext-multiaddr to advertise one topics="wakunode waku" tid=3361246
+INF 2026-12-29 08:25:58.225-03:00 Health monitor loop start                  tid=3361246
+INF 2026-12-29 08:25:58.226-03:00 starting keepalive                         tid=3361246 randomPeersKeepalive=10s allPeersKeepalive=2m
+{"wall_ms":1798543558245,"service_event":"ready","peerId":"16Uiu2HAkvgn8xVh6bqbjELRavU135Y7wqwqhUAMuiwafEunF7eFr","tcpPort":60000,"quicPort":60001,"httpPort":18645,"pubsubTopic":"/waku/2/rs/3/0"}
+{"wall_ms":1798543567507,"service_event":"peer_event","kind":"EventConnected","peerId":"16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"}
+{"wall_ms":1798543567539,"service_event":"peer_event","kind":"EventIdentified","peerId":"16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"}
+{"wall_ms":1798543567561,"service_event":"peer_event","kind":"EventMetadataUpdated","peerId":"16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"}
+INF 2026-12-29 08:26:08.245-03:00 Node is online                             topics="waku online monitor" tid=3361246
+{"wall_ms":1798543570878,"service_event":"published","payload":"s1a_pause_no_discv5-pre","msgHash":"0x732ec59102fe746203263446f387e9c7a2915599757944f8a7fcaaba92f7e6d0"}
+{"wall_ms":1798543570934,"service_event":"peer_event","kind":"EventDisconnected","peerId":"16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"}
+ERR 2026-12-29 08:26:14.395-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...XDt6c2 error="could not open push stream: peerId not found in connManager: 16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"
+{"wall_ms":1798543574396,"service_event":"published","payload":"s1a_pause_no_discv5-gap1","msgHash":"0x4fd2fb6441d45b30d49dd9da3830e9d8b8a7db3fd30a600e22af8c4dcf2cba34"}
+WRN 2026-12-29 08:26:18.247-03:00 Node is offline                            topics="waku online monitor" tid=3361246
+ERR 2026-12-29 08:26:34.396-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...XDt6c2 error="could not open push stream: peerId not found in connManager: 16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"
+{"wall_ms":1798543594397,"service_event":"published","payload":"s1a_pause_no_discv5-gap2","msgHash":"0xb1e44ff0fc6986ad45b12ae162392ab8ab7fbee6053ec9253e95b8e453bcc316"}
+{"wall_ms":1798543619491,"service_event":"peer_event","kind":"EventConnected","peerId":"16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"}
+{"wall_ms":1798543619501,"service_event":"peer_event","kind":"EventIdentified","peerId":"16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"}
+{"wall_ms":1798543619508,"service_event":"peer_event","kind":"EventMetadataUpdated","peerId":"16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"}
+INF 2026-12-29 08:27:03.255-03:00 Node is online                             topics="waku online monitor" tid=3361246
+{"wall_ms":1798543686419,"service_event":"published","payload":"s1a_pause_no_discv5-post","msgHash":"0x491905e6c22546221adb4e6f282a4b74bf3a8b3e6502104cf4b24851979425a8"}
+{"wall_ms":1798543686593,"service_event":"peer_event","kind":"EventDisconnected","peerId":"16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"}
+{"wall_ms":1798543691494,"service_event":"peer_event","kind":"EventConnected","peerId":"16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"}
+{"wall_ms":1798543691522,"service_event":"peer_event","kind":"EventIdentified","peerId":"16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"}
+{"wall_ms":1798543691545,"service_event":"peer_event","kind":"EventMetadataUpdated","peerId":"16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"}
+WRN 2026-12-29 08:28:13.263-03:00 Node is offline                            topics="waku online monitor" tid=3361246
+ERR 2026-12-29 08:28:14.690-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...XDt6c2 error="could not open push stream: peerId not found in connManager: 16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"
+{"wall_ms":1798543694692,"service_event":"published","payload":"s1b_pause_default_discv5-pre","msgHash":"0xe2f1392885544504d64d9c71eaef66e238563fed9f421dcda2f576b9d406aced"}
+{"wall_ms":1798543694752,"service_event":"peer_event","kind":"EventDisconnected","peerId":"16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"}
+ERR 2026-12-29 08:28:18.218-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...XDt6c2 error="could not open push stream: peerId not found in connManager: 16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"
+ERR 2026-12-29 08:28:18.218-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...S8M42Q error="could not open push stream: peerId not found in connManager: 16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"
+{"wall_ms":1798543698219,"service_event":"published","payload":"s1b_pause_default_discv5-gap1","msgHash":"0x96b14e1b2ff7a7042f123341bae32e0a7d3a402ee08f42c89a7bb5182967271e"}
+ERR 2026-12-29 08:28:38.219-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...XDt6c2 error="could not open push stream: peerId not found in connManager: 16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"
+ERR 2026-12-29 08:28:38.219-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...S8M42Q error="could not open push stream: peerId not found in connManager: 16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"
+{"wall_ms":1798543718221,"service_event":"published","payload":"s1b_pause_default_discv5-gap2","msgHash":"0xd38870380eb85ff04d6af24f0f98149d2bd894c6fd25fa54f72aa209cc1ca130"}
+{"wall_ms":1798543743312,"service_event":"peer_event","kind":"EventConnected","peerId":"16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"}
+{"wall_ms":1798543743320,"service_event":"peer_event","kind":"EventIdentified","peerId":"16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"}
+{"wall_ms":1798543743330,"service_event":"peer_event","kind":"EventMetadataUpdated","peerId":"16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"}
+INF 2026-12-29 08:29:08.271-03:00 Node is online                             topics="waku online monitor" tid=3361246
+ERR 2026-12-29 08:30:10.239-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...XDt6c2 error="could not open push stream: peerId not found in connManager: 16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"
+{"wall_ms":1798543810241,"service_event":"published","payload":"s1b_pause_default_discv5-post","msgHash":"0xce5329aa8a81f7eda7fb1696cd089c8617c66ac1fed50994575782a9f973547c"}
+{"wall_ms":1798543810396,"service_event":"peer_event","kind":"EventDisconnected","peerId":"16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"}
+{"wall_ms":1798543814573,"service_event":"peer_event","kind":"EventConnected","peerId":"16Uiu2HAmPhfGi9UnmAqXQXeZydtG5F88BwG5Woz5SXq7cUP2NCoZ"}
+{"wall_ms":1798543814601,"service_event":"peer_event","kind":"EventIdentified","peerId":"16Uiu2HAmPhfGi9UnmAqXQXeZydtG5F88BwG5Woz5SXq7cUP2NCoZ"}
+{"wall_ms":1798543814621,"service_event":"peer_event","kind":"EventMetadataUpdated","peerId":"16Uiu2HAmPhfGi9UnmAqXQXeZydtG5F88BwG5Woz5SXq7cUP2NCoZ"}
+ERR 2026-12-29 08:30:17.769-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...XDt6c2 error="could not open push stream: peerId not found in connManager: 16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"
+ERR 2026-12-29 08:30:17.769-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...S8M42Q error="could not open push stream: peerId not found in connManager: 16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"
+{"wall_ms":1798543817771,"service_event":"published","payload":"s1c_pause_discv5_on-pre","msgHash":"0x8bef56119a150f1ce5f4d90ae865ee59ac146289a47ca7eea77122461833e0ee"}
+{"wall_ms":1798543817833,"service_event":"peer_event","kind":"EventDisconnected","peerId":"16Uiu2HAmPhfGi9UnmAqXQXeZydtG5F88BwG5Woz5SXq7cUP2NCoZ"}
+WRN 2026-12-29 08:30:18.279-03:00 Node is offline                            topics="waku online monitor" tid=3361246
+ERR 2026-12-29 08:30:21.287-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...P2NCoZ error="could not open push stream: peerId not found in connManager: 16Uiu2HAmPhfGi9UnmAqXQXeZydtG5F88BwG5Woz5SXq7cUP2NCoZ"
+ERR 2026-12-29 08:30:21.287-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...XDt6c2 error="could not open push stream: peerId not found in connManager: 16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"
+ERR 2026-12-29 08:30:21.287-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...S8M42Q error="could not open push stream: peerId not found in connManager: 16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"
+{"wall_ms":1798543821288,"service_event":"published","payload":"s1c_pause_discv5_on-gap1","msgHash":"0x8bead4e953e7cc4b9677bc8dd68968dfbaa086effde2c850e5928dd662c181db"}
+ERR 2026-12-29 08:30:41.288-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...P2NCoZ error="could not open push stream: peerId not found in connManager: 16Uiu2HAmPhfGi9UnmAqXQXeZydtG5F88BwG5Woz5SXq7cUP2NCoZ"
+ERR 2026-12-29 08:30:41.288-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...XDt6c2 error="could not open push stream: peerId not found in connManager: 16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"
+ERR 2026-12-29 08:30:41.288-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...S8M42Q error="could not open push stream: peerId not found in connManager: 16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"
+{"wall_ms":1798543841289,"service_event":"published","payload":"s1c_pause_discv5_on-gap2","msgHash":"0xf7b2ecf3b874bc6ae3b3e487a74d4ad42e929d22a30e879312fddcd49171685f"}
+INF 2026-12-29 08:30:58.226-03:00 Relay peer connections                     topics="waku node peer_manager" tid=3361246 inRelayConns=0/50 outRelayConns=0/25 totalConnections=0/150 notConnectedPeers=3 outsideBackoffPeers=1
+{"wall_ms":1798543866379,"service_event":"peer_event","kind":"EventConnected","peerId":"16Uiu2HAmPhfGi9UnmAqXQXeZydtG5F88BwG5Woz5SXq7cUP2NCoZ"}
+{"wall_ms":1798543866387,"service_event":"peer_event","kind":"EventIdentified","peerId":"16Uiu2HAmPhfGi9UnmAqXQXeZydtG5F88BwG5Woz5SXq7cUP2NCoZ"}
+{"wall_ms":1798543866397,"service_event":"peer_event","kind":"EventMetadataUpdated","peerId":"16Uiu2HAmPhfGi9UnmAqXQXeZydtG5F88BwG5Woz5SXq7cUP2NCoZ"}
+INF 2026-12-29 08:31:13.289-03:00 Node is online                             topics="waku online monitor" tid=3361246
+ERR 2026-12-29 08:32:13.319-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...XDt6c2 error="could not open push stream: peerId not found in connManager: 16Uiu2HAm93qsLfzn5fNvJRnkg4SwMZXhc82GzrEBCEbC4ZXDt6c2"
+ERR 2026-12-29 08:32:13.319-03:00 Push to peer failed                        topics="waku filter" tid=3361246 peerId=16Uiu2...S8M42Q error="could not open push stream: peerId not found in connManager: 16Uiu2HAmPmZFkHkEmgS6Q32PvUyu6ysSPMpipnES9exwgbS8M42Q"
+{"wall_ms":1798543933320,"service_event":"published","payload":"s1c_pause_discv5_on-post","msgHash":"0xd4aec30df2fa27f2ce98597422e107e7c8ffa42b664c9ef27d452daed1c1be40"}
+{"wall_ms":1798543933468,"service_event":"peer_event","kind":"EventDisconnected","peerId":"16Uiu2HAmPhfGi9UnmAqXQXeZydtG5F88BwG5Woz5SXq7cUP2NCoZ"}

@@ -1,0 +1,117 @@
+[
+  {
+    "scenario": "s1a_pause_no_discv5",
+    "uid": 10192,
+    "discv5": false,
+    "pause_reply_ret": 0,
+    "race_disconnected_minus_reply_ms": -5019,
+    "srv_disc_sec": 5.087,
+    "leaked_during_pause": 0,
+    "backfill_sec": 66.93,
+    "gap1_source": "history",
+    "gap2_source": "history",
+    "uid_quiet_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 0,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 0,
+      "total_bytes": 0
+    },
+    "pcap_quiet": {
+      "counts": {
+        "total": 46,
+        "service_tcp": 0,
+        "service_udp": 0,
+        "dns_one_one_one_one": 0,
+        "dns_other": 4,
+        "udp_other": 36,
+        "tcp_other": 5
+      },
+      "dns_targets": {
+        "10.0.2.3:53(android.googleapis.com)": 2,
+        "reply:10.0.2.3:53(android.googleapis.com)": 2
+      },
+      "service_endpoints": {},
+      "udp_other_top": {
+        "10.0.2.16:59135->172.217.115.4:443": 18,
+        "172.217.115.4:443->10.0.2.16:59135": 17,
+        "10.0.2.16:53578->10.0.2.2:5351": 1
+      }
+    }
+  },
+  {
+    "scenario": "s1b_pause_default_discv5",
+    "uid": 10192,
+    "discv5": null,
+    "pause_reply_ret": 0,
+    "race_disconnected_minus_reply_ms": -5033,
+    "srv_disc_sec": 5.242,
+    "leaked_during_pause": 0,
+    "backfill_sec": 68.11,
+    "gap1_source": "history",
+    "gap2_source": "history",
+    "uid_quiet_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 0,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 0,
+      "total_bytes": 0
+    },
+    "pcap_quiet": {
+      "counts": {
+        "total": 0,
+        "service_tcp": 0,
+        "service_udp": 0,
+        "dns_one_one_one_one": 0,
+        "dns_other": 0,
+        "udp_other": 0,
+        "tcp_other": 0
+      },
+      "dns_targets": {},
+      "service_endpoints": {},
+      "udp_other_top": {}
+    }
+  },
+  {
+    "scenario": "s1c_pause_discv5_on",
+    "uid": 10192,
+    "discv5": true,
+    "pause_reply_ret": 0,
+    "race_disconnected_minus_reply_ms": -5181,
+    "srv_disc_sec": 6.027,
+    "leaked_during_pause": 0,
+    "backfill_sec": 67.86,
+    "gap1_source": "history",
+    "gap2_source": "history",
+    "uid_quiet_packets": {
+      "dns_udp_pkts": 0,
+      "svc_tcp_pkts": 0,
+      "svc_quic_pkts": 0,
+      "other_udp_pkts": 0,
+      "other_tcp_pkts": 0,
+      "other_pkts": 0,
+      "total_pkts": 0,
+      "total_bytes": 0
+    },
+    "pcap_quiet": {
+      "counts": {
+        "total": 3,
+        "service_tcp": 0,
+        "service_udp": 0,
+        "dns_one_one_one_one": 0,
+        "dns_other": 0,
+        "udp_other": 0,
+        "tcp_other": 3
+      },
+      "dns_targets": {},
+      "service_endpoints": {},
+      "udp_other_top": {}
+    }
+  }
+]
