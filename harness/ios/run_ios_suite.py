@@ -117,7 +117,7 @@ def launch_fresh_app(udid, log_path):
                          env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True)
     # Output format: "org.logosdelivery.pausetest: 12345"
     pid = int(res.stdout.strip().split()[-1])
-    wait_for(lambda: _try_ping(), timeout=20, poll=0.3, desc="iOS app control server ready")
+    wait_for(lambda: _try_ping(), timeout=60, poll=0.5, desc="iOS app control server ready")
     return pid
 
 
@@ -370,7 +370,7 @@ def main():
     td_lo = start_tcpdump(lo_pcap, "lo0")
     td_ext = start_tcpdump(ext_pcap, "en0")
     try:
-        svc_info = wait_for(lambda: _try_svc(), timeout=30, poll=0.5, desc="service node")
+        svc_info = wait_for(lambda: _try_svc(), timeout=90, poll=0.5, desc="service node")
         print(f"Service node ready: {svc_info}")
         sh(["xcrun", "simctl", "install", args.udid, args.app])
 

@@ -64,7 +64,17 @@ jobs:
             ~/.nimble/pkgcache
           key: ${{ steps.cache-nimble.outputs.cache-primary-key }}
 
+      - name: Restore compiled iOS & service_node artifacts cache
+        id: cache-bins
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            logos-delivery/build/ios/
+            logos-delivery/build/service_node
+          key: ${{ runner.os }}-${{ runner.arch }}-ios-bins-${{ inputs.target || 'fixed' }}-${{ inputs.has_pause_resume || '1' }}-${{ hashFiles('bench/patches/*.patch', 'bench/harness/ios/PauseTestApp/**', 'bench/harness/service_node.nim') }}
+
       - name: Build liblogosdelivery + tinycbor for iOS Simulator (native runner arch)
+        if: steps.cache-bins.outputs.cache-hit != 'true'
         working-directory: logos-delivery
         run: |
           SIM_ARCH="$(uname -m)"
@@ -87,6 +97,7 @@ jobs:
           ls -la "$SIM_DIR/"
 
       - name: Build PauseTest.app for iOS Simulator
+        if: steps.cache-bins.outputs.cache-hit != 'true'
         working-directory: logos-delivery
         run: |
           SIM_ARCH="$(uname -m)"
@@ -118,6 +129,7 @@ jobs:
           file "$APP_DIR/PauseTest"
 
       - name: Build macOS host service_node
+        if: steps.cache-bins.outputs.cache-hit != 'true'
         working-directory: logos-delivery
         run: |
           NIM_BIN="$(ls -d "$PWD"/nimbledeps/pkgs2/nim-2.2.*/bin | head -n1)/nim"
@@ -129,6 +141,15 @@ jobs:
             build/service_node.nim
           rm -f build/service_node.nim
           ls -lh build/service_node
+
+      - name: Save compiled iOS & service_node artifacts cache
+        if: always() && steps.cache-bins.outputs.cache-hit != 'true' && hashFiles('logos-delivery/build/service_node') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            logos-delivery/build/ios/
+            logos-delivery/build/service_node
+          key: ${{ steps.cache-bins.outputs.cache-primary-key }}
 
       - name: Boot iOS Simulator & run pause/resume stress suite
         working-directory: logos-delivery
