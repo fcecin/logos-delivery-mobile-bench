@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: 'Target stack: fixed (apply patches 0001+0002 onto 233c232a) or baseline (233c232a)'
+        description: 'Target stack: fixed (apply patches 0001+0002 onto e2dd1464) or baseline (e2dd1464)'
         default: 'fixed'
       runner:
         description: 'GitHub-hosted macOS runner label (macos-15-intel or macos-15)'
@@ -26,12 +26,12 @@ jobs:
         with:
           path: bench
 
-      - name: Checkout logos-delivery at baseline 233c232abc53df08238b72a7836c24ea1dcd5b92
+      - name: Checkout logos-delivery at baseline e2dd146400ed9a85ee8336a6840b80941887bef1
         run: |
           git init logos-delivery
           cd logos-delivery
           git remote add origin https://github.com/logos-messaging/logos-delivery.git
-          git fetch --depth 1 origin 233c232abc53df08238b72a7836c24ea1dcd5b92
+          git fetch --depth 1 origin e2dd146400ed9a85ee8336a6840b80941887bef1
           git checkout -f FETCH_HEAD
           if [ "${{ inputs.target || 'fixed' }}" = "fixed" ]; then
             git config user.name "CI Runner"
@@ -40,8 +40,9 @@ jobs:
           fi
           git log -3 --oneline
 
-      - name: Cache nimbledeps
-        uses: actions/cache@v4
+      - name: Restore nimbledeps cache
+        id: cache-nimble
+        uses: actions/cache/restore@v4
         with:
           path: |
             logos-delivery/nimbledeps/
@@ -52,6 +53,16 @@ jobs:
       - name: Install nimble deps
         working-directory: logos-delivery
         run: make build-deps
+
+      - name: Save nimbledeps cache
+        if: always() && steps.cache-nimble.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            logos-delivery/nimbledeps/
+            logos-delivery/nimble.paths
+            ~/.nimble/pkgcache
+          key: ${{ steps.cache-nimble.outputs.cache-primary-key }}
 
       - name: Build liblogosdelivery + tinycbor for iOS Simulator (native runner arch)
         working-directory: logos-delivery
@@ -100,7 +111,7 @@ jobs:
             -L"$SIM_DIR" \
             -Wl,-force_load,"$SIM_DIR/liblogosdelivery.a" \
             -ltinycbor $LEOPARD_FLAG \
-            -framework UIKit -framework Foundation \
+            -framework UIKit -framework Foundation -framework Security -framework CFNetwork \
             -lc++ -lsqlite3 -lz \
             -o "$APP_DIR/PauseTest"
           codesign -s - --force "$APP_DIR"

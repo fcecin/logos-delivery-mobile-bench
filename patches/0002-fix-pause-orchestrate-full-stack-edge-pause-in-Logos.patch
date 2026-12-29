@@ -1,4 +1,4 @@
-From 4a756ea7e78fbb647b79a4d98817516bdcfb16ae Mon Sep 17 00:00:00 2001
+From e7060efd33b85a85aaee6b96d36c845c7cb6de13 Mon Sep 17 00:00:00 2001
 From: Fabiana Cecin <fabiana@waku.org>
 Date: Tue, 29 Dec 2026 03:38:23 -0300
 Subject: [PATCH 2/2] fix(pause): orchestrate full-stack edge pause in
@@ -10,7 +10,7 @@ Subject: [PATCH 2/2] fix(pause): orchestrate full-stack edge pause in
 * update pause documentation and add tests
 ---
  .../liteprotocoltester/liteprotocoltester.nim |   2 +-
- library/README.md                             |  21 +-
+ library/README.md                             |  35 +-
  library/kernel_api/protocols/mix_api.nim      |   3 +
  library/logos_delivery_api/messaging_api.nim  |  15 +-
  logos_delivery/api/conf/messaging_conf.nim    |   2 +-
@@ -21,8 +21,8 @@ Subject: [PATCH 2/2] fix(pause): orchestrate full-stack edge pause in
  logos_delivery/channels/reliable_channel.nim  | 112 ++-
  .../channels/reliable_channel_manager.nim     |  36 +-
  .../scalable_data_sync/scalable_data_sync.nim |  48 +-
- logos_delivery/logos_delivery.nim             | 249 +++++-
- logos_delivery/messaging/api/pause.nim        |  60 --
+ logos_delivery/logos_delivery.nim             | 267 +++++-
+ logos_delivery/messaging/api/pause.nim        |  83 --
  logos_delivery/messaging/api/send.nim         |   2 +
  .../recv_service/recv_service.nim             | 123 ++-
  .../send_service/send_service.nim             |  10 +-
@@ -30,6 +30,7 @@ Subject: [PATCH 2/2] fix(pause): orchestrate full-stack edge pause in
  .../messaging/messaging_client_lifecycle.nim  |  25 +-
  logos_delivery/waku/api/discovery.nim         |   6 +
  logos_delivery/waku/api/edge_pause.nim        |  52 --
+ .../waku/api/events/node_events.nim           |   4 +-
  logos_delivery/waku/api/filter.nim            |   6 +
  logos_delivery/waku/api/lightpush.nim         |   2 +
  logos_delivery/waku/api/peer_manager.nim      |   6 +
@@ -41,13 +42,13 @@ Subject: [PATCH 2/2] fix(pause): orchestrate full-stack edge pause in
  .../waku/node/subscription_manager.nim        |  33 +-
  logos_delivery/waku/node/waku_node.nim        |   2 +
  .../waku/node/waku_node/mix_rln.nim           |  62 +-
- logos_delivery/waku/waku.nim                  | 387 ++++++---
- tests/api/test_api_receive.nim                | 819 +++++++++++++++++-
+ logos_delivery/waku/waku.nim                  | 387 +++++---
+ tests/api/test_api_receive.nim                | 856 +++++++++++++++++-
  tests/api/test_conf.nim                       |  46 +-
  tests/ffi/test_messaging_api.nim              |  48 +
  tests/testlib/wakunodeconf.nim                |   2 +-
  tools/confutils/cli_args.nim                  |  12 +-
- 38 files changed, 1971 insertions(+), 460 deletions(-)
+ 39 files changed, 2032 insertions(+), 495 deletions(-)
  delete mode 100644 logos_delivery/messaging/api/pause.nim
  delete mode 100644 logos_delivery/waku/api/edge_pause.nim
 
@@ -65,10 +66,10 @@ index 1c909d43..9e939b8a 100644
    wakuNodeConf.restAddress = conf.restAddress
    wakuNodeConf.restPort = conf.restPort
 diff --git a/library/README.md b/library/README.md
-index 979ac4ef..876d79bb 100644
+index c8dfa069..62ca5d6a 100644
 --- a/library/README.md
 +++ b/library/README.md
-@@ -265,20 +265,13 @@ int logosdelivery_ctx_pause(
+@@ -265,25 +265,13 @@ int logosdelivery_ctx_pause(
  **Parameters:**
  - `disconnectAfterMs`: How long the node keeps receiving before it disconnects
  
@@ -77,24 +78,31 @@ index 979ac4ef..876d79bb 100644
 -From then on it receives nothing and a send is not delivered. The subscriptions
 -are kept for `logosdelivery_ctx_resume`. A `logosdelivery_ctx_resume` before
 -`disconnectAfterMs` ends leaves the node untouched.
-+After `disconnectAfterMs` the node stops its libp2p transports, discovery loops, built-in on-chain RLN RPC, health monitor loops, send service, rate limit manager, receive backfill and pruner loops, and reliable-channel timers so background traffic no longer wakes the device (an in-flight OS hostname lookup without explicit DNS name servers can still finish in the background). While paused, `logosdelivery_ctx_send`, `logosdelivery_ctx_channel_send`, and `logosdelivery_ctx_channel_create` return `RET_ERR` (sends end with `(NotConnected)` without advancing channel SDS state, and a channel send already in flight when pause begins can fail mid-send), already-queued sends continue aging against the delivery window (emitting `onMessageError` on resume if expired), and no messages are received. Content-topic subscriptions and persisted state stay intact for `logosdelivery_ctx_resume`; subscription updates and `logosdelivery_ctx_channel_close` calls made while paused defer persistence writes until `logosdelivery_ctx_resume` or `logosdelivery_ctx_stop_node` so local persistence stays quiescent while paused (those deferred updates are lost if the OS kills the app before resume or stop).
- 
+-
 -The delay runs only while the app runs. iOS suspends a backgrounded app a few
 -seconds after its background task ends, so a longer delay never ends there and
 -the connection stays open. On iOS, call `logosdelivery_ctx_pause` with
 -`disconnectAfterMs = 0` inside `beginBackgroundTask`, and end the task in the
 -reply callback.
-+With `disconnectAfterMs = 0`, the reply callback runs after teardown completes, in-flight channel operations drain, and queued local persistence writes are flushed and checkpointed (cancelling any pending delayed pause or in-progress `logosdelivery_ctx_resume`). If checkpointing persistence fails, the callback answers `RET_ERR` while leaving the node paused so a retry of `logosdelivery_ctx_pause` with `disconnectAfterMs = 0` retries the checkpoint; if a prior queued persistence write failed on a storage job, flush continues answering `RET_ERR` until the node is stopped and restarted, while `logosdelivery_ctx_resume` and `logosdelivery_ctx_stop_node` still work. With a positive delay, the call replaces any prior pending delay timer and returns after scheduling the new timer, without interrupting an in-progress `logosdelivery_ctx_resume` until the delay expires. Calling `logosdelivery_ctx_resume` before `disconnectAfterMs` elapses cancels the pending timer and leaves the node running. Calling `logosdelivery_ctx_pause` while already paused (with no resume pending and persistence already flushed) is a no-op. If a concurrent `logosdelivery_ctx_resume` or `logosdelivery_ctx_stop_node` supersedes an in-progress pause, the reply answers `RET_ERR`.
- 
+-
+-With `disconnectAfterMs = 0` the reply comes once the node is disconnected, and
+-answers `RET_ERR` if the disconnect failed. With a delay the reply comes at
+-once, and a disconnect that fails later is an `onNodeError` event of kind
+-`PauseFailed`.
+-
 -Answers `RET_ERR` on a node that is not an edge node, and while a
 -`logosdelivery_ctx_resume` is in progress.
++After `disconnectAfterMs` the node stops its libp2p transports, discovery loops, built-in on-chain RLN RPC, health monitor loops, send service, rate limit manager, receive backfill and pruner loops, and reliable-channel timers so background traffic no longer wakes the device (an in-flight OS hostname lookup without explicit DNS name servers can still finish in the background). While paused, `logosdelivery_ctx_send`, `logosdelivery_ctx_channel_send`, and `logosdelivery_ctx_channel_create` return `RET_ERR` (sends end with `(NotConnected)` without advancing channel SDS state, and a channel send already in flight when pause begins can fail mid-send), already-queued sends continue aging against the delivery window (emitting `onMessageError` on resume if expired), and no messages are received. Content-topic subscriptions and persisted state stay intact for `logosdelivery_ctx_resume`; subscription updates and `logosdelivery_ctx_channel_close` calls made while paused defer persistence writes until `logosdelivery_ctx_resume` or `logosdelivery_ctx_stop_node` so local persistence stays quiescent while paused (those deferred updates are lost if the OS kills the app before resume or stop).
++
++With `disconnectAfterMs = 0`, the reply callback runs after teardown completes, in-flight channel operations drain, and queued local persistence writes are flushed and checkpointed (cancelling any pending delayed pause or in-progress `logosdelivery_ctx_resume`). If checkpointing persistence fails, the callback answers `RET_ERR` while leaving the node paused so a retry of `logosdelivery_ctx_pause` with `disconnectAfterMs = 0` retries the checkpoint; if a prior queued persistence write failed on a storage job, flush continues answering `RET_ERR` until the node is stopped and restarted, while `logosdelivery_ctx_resume` and `logosdelivery_ctx_stop_node` still work. With a positive delay, the call replaces any prior pending delay timer and returns after scheduling the new timer, without interrupting an in-progress `logosdelivery_ctx_resume` until the delay expires; if checkpointing fails when the delay expires, an `onNodeError` event of kind `PauseFailed` (`details.disconnectAfterMs`) is emitted while leaving the node paused. Calling `logosdelivery_ctx_resume` before `disconnectAfterMs` elapses cancels the pending timer and leaves the node running. Calling `logosdelivery_ctx_pause` while already paused (with no resume pending and persistence already flushed) is a no-op. If a concurrent `logosdelivery_ctx_resume` or `logosdelivery_ctx_stop_node` supersedes an in-progress pause, the reply answers `RET_ERR`.
++
 +The delay runs only while the app runs. iOS suspends a backgrounded app a few seconds after its background task ends, so a longer delay never ends there and sockets stay open. On iOS, call `logosdelivery_ctx_pause` with `disconnectAfterMs = 0` inside `beginBackgroundTask`, and end the task in the reply callback.
 +
 +Answers `RET_ERR` on a node that is not an edge node, on a kernel-only node without the messaging layer, or when the node is not started. If the optional REST server or a host-owned external RLN plugin is enabled, pause does not stop them; call `logosdelivery_ctx_stop_node` to shut down the whole node. Enabling explicit NAT mapping or an external discovery plugin can add teardown or resume latency before the reply callback runs.
  
  #### `logosdelivery_ctx_resume`
  Ends a pause when the app comes back to the foreground.
-@@ -291,9 +284,7 @@ int logosdelivery_ctx_resume(
+@@ -296,9 +284,7 @@ int logosdelivery_ctx_resume(
  );
  ```
  
@@ -105,6 +113,18 @@ index 979ac4ef..876d79bb 100644
  
  ### Events
  
+@@ -330,9 +316,8 @@ Event names: `onMessageSent`, `onMessageError`,
+ 
+ - `IpColocationLimitExceeded`: more peers share one IP than the `colocationLimit` config option
+   allows, and the node disconnected the oldest of them.
+-- `PauseFailed`: a `logosdelivery_ctx_pause` with a delay could not disconnect
+-  the node once its `disconnectAfterMs` ended (`details.disconnectAfterMs`).
+-  The node still dials no peer until `logosdelivery_ctx_resume`.
++- `PauseFailed`: a `logosdelivery_ctx_pause` with a positive delay failed to checkpoint local persistence once `disconnectAfterMs` elapsed (`details.disconnectAfterMs`).
++  The node stays paused (dialing no peer and receiving no messages) until `logosdelivery_ctx_resume` or `logosdelivery_ctx_stop_node`, and a retry of `logosdelivery_ctx_pause` retries the checkpoint.
+ 
+ ```json
+ {
 diff --git a/library/kernel_api/protocols/mix_api.nim b/library/kernel_api/protocols/mix_api.nim
 index 07b50e07..907390f3 100644
 --- a/library/kernel_api/protocols/mix_api.nim
@@ -127,7 +147,7 @@ index 07b50e07..907390f3 100644
    if mix.isNil():
      return err("Mix is not enabled")
 diff --git a/library/logos_delivery_api/messaging_api.nim b/library/logos_delivery_api/messaging_api.nim
-index 24ac53fd..46b2b41b 100644
+index 2298d1e0..46b2b41b 100644
 --- a/library/logos_delivery_api/messaging_api.nim
 +++ b/library/logos_delivery_api/messaging_api.nim
 @@ -35,21 +35,28 @@ proc logosdelivery_unsubscribe(
@@ -144,7 +164,7 @@ index 24ac53fd..46b2b41b 100644
    requireMessaging(self, "Pause"):
      return err(errMsg)
  
--  self.messagingClient.pause(chronos.milliseconds(int64(disconnectAfterMs))).isOkOr:
+-  (await self.messagingClient.pause(chronos.milliseconds(int64(disconnectAfterMs)))).isOkOr:
 +  (await self.pause(chronos.milliseconds(int64(disconnectAfterMs)))).isOkOr:
      return err("Pause failed: " & error)
  
@@ -227,14 +247,14 @@ index 51e08a18..03005689 100644
    # --- health ---
    isOnline(ld) is Future[Result[bool, string]]
 diff --git a/logos_delivery/api/messaging_client_api.nim b/logos_delivery/api/messaging_client_api.nim
-index cb6e4129..30eb5e3b 100644
+index 3a9c2a9c..30eb5e3b 100644
 --- a/logos_delivery/api/messaging_client_api.nim
 +++ b/logos_delivery/api/messaging_client_api.nim
 @@ -9,8 +9,6 @@ type MessagingApi* = concept c
    subscribe(c, contentTopic = ContentTopic) is Future[Result[void, string]]
    unsubscribe(c, contentTopic = ContentTopic) is Result[void, string]
    send(c, envelope = MessageEnvelope) is Future[Result[WakuMessageHash, SendError]]
--  pause(c, disconnectAfter = Duration) is Result[void, string]
+-  pause(c, disconnectAfter = Duration) is Future[Result[void, string]]
 -  resume(c) is Future[Result[void, string]]
    maxPayloadSize(c, contentTopic = ContentTopic) is Result[int, string]
  
@@ -609,10 +629,10 @@ index 1d69eab1..0d429e85 100644
  
  proc wrapOutgoing*(
 diff --git a/logos_delivery/logos_delivery.nim b/logos_delivery/logos_delivery.nim
-index 884d8194..b08d656d 100644
+index 884d8194..e9b8821a 100644
 --- a/logos_delivery/logos_delivery.nim
 +++ b/logos_delivery/logos_delivery.nim
-@@ -19,15 +19,15 @@ import results, chronos, chronicles
+@@ -19,26 +19,27 @@ import results, chronos, chronicles
  
  # Waku layer
  import logos_delivery/waku/waku
@@ -631,7 +651,10 @@ index 884d8194..b08d656d 100644
  # Kernel event surface (`MessageSeenEvent`) plus the remaining waku health events.
  import logos_delivery/api/events/kernel_events
  export kernel_events
-@@ -37,8 +37,8 @@ export health_events
+ import logos_delivery/waku/api/events/health_events
+ export health_events
++import logos_delivery/waku/api/events/node_events
+ 
  # Messaging layer
  import logos_delivery/messaging/[messaging_client, messaging_client_lifecycle]
  export messaging_client
@@ -642,7 +665,7 @@ index 884d8194..b08d656d 100644
  import logos_delivery/api/events/messaging_client_events
  export messaging_client_events
  import logos_delivery/api/conf/messaging_conf
-@@ -46,13 +46,13 @@ export messaging_conf
+@@ -46,13 +47,13 @@ export messaging_conf
  
  # Reliable Channel layer
  import logos_delivery/channels/reliable_channel_manager
@@ -659,7 +682,7 @@ index 884d8194..b08d656d 100644
  
  import logos_delivery/api/logos_delivery_api
  export logos_delivery_api
-@@ -66,21 +66,45 @@ export logos_delivery_conf
+@@ -66,21 +67,45 @@ export logos_delivery_conf
  logScope:
    topics = "logosdelivery"
  
@@ -707,7 +730,7 @@ index 884d8194..b08d656d 100644
  
    StopHook* = proc(): Future[void] {.async: (raises: []), gcsafe.}
  
-@@ -243,10 +267,202 @@ func isRunning*(self: LogosDelivery): bool =
+@@ -243,10 +268,219 @@ func isRunning*(self: LogosDelivery): bool =
    ## True while a layer still holds what `stop` releases; the channel manager
    ## needs no test, its `stop` is already a no-op when empty.
    let transportUp =
@@ -738,8 +761,20 @@ index 884d8194..b08d656d 100644
 +  self.stopWaiters > 0 or
 +    (self.pendingPauseOps.len > 0 and self.pendingPauseOps[^1].action != op.action)
 +
++proc emitDelayedPauseFailed(
++    self: LogosDelivery, delayed: Opt[Duration], message: string
++) =
++  if delayed.isNone():
++    return
++  EventNodeError.emit(
++    self.waku.brokerCtx,
++    NodeErrorKind.PauseFailed,
++    message,
++    @[("disconnectAfterMs", $delayed.get().milliseconds)],
++  )
++
 +proc executePause(
-+    self: LogosDelivery
++    self: LogosDelivery, delayed = Opt.none(Duration)
 +): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
 +  if self.stopWaiters > 0 or
 +      self.state notin {LifecycleState.Running, LifecycleState.Paused}:
@@ -771,7 +806,9 @@ index 884d8194..b08d656d 100644
 +    if self.isSuperseded(op):
 +      return err("could not pause: cancelled")
 +    flushRes.isOkOr:
-+      return err("could not pause: " & error)
++      let msg = "could not pause: " & error
++      self.emitDelayedPauseFailed(delayed, msg)
++      return err(msg)
 +    return ok()
 +
 +  # Reject new sends, kernel ops, channel ops, and dials before the first await.
@@ -794,7 +831,9 @@ index 884d8194..b08d656d 100644
 +  if self.isSuperseded(op):
 +    return err("could not pause: cancelled")
 +  pauseRes.isOkOr:
-+    return err("could not pause: " & error)
++    let msg = "could not pause: " & error
++    self.emitDelayedPauseFailed(delayed, msg)
++    return err(msg)
 +  return ok()
 +
 +proc runDelayedPause(
@@ -811,7 +850,7 @@ index 884d8194..b08d656d 100644
 +  if self.stopWaiters > 0 or self.pauseDelayGen != expectedGen or
 +      self.state notin {LifecycleState.Running, LifecycleState.Paused}:
 +    return
-+  (await noCancel self.executePause()).isOkOr:
++  (await noCancel self.executePause(Opt.some(delay))).isOkOr:
 +    debug "Delayed pause did not complete", error = error
 +
 +proc pause*(
@@ -821,6 +860,7 @@ index 884d8194..b08d656d 100644
 +  ## With `disconnectAfter == ZeroDuration`, waits until teardown and flush complete.
 +  ## If persistence flush fails, returns an error while leaving the node paused.
 +  ## With a positive delay, schedules teardown and returns immediately.
++  ## If a delayed pause fails later, emits `EventNodeError` of kind `PauseFailed`.
 +  if self.waku.isNil():
 +    return err("Waku node is not initialized")
 +  if self.stopWaiters > 0 or
@@ -911,7 +951,7 @@ index 884d8194..b08d656d 100644
  proc start*(self: LogosDelivery): Future[Result[void, string]] {.async.} =
    ## Starts each present layer bottom-up: transport, then messaging, then channels.
    ## Only a stopped node starts. A start on a running node is a no-op. A start
-@@ -262,6 +478,8 @@ proc start*(self: LogosDelivery): Future[Result[void, string]] {.async.} =
+@@ -262,6 +496,8 @@ proc start*(self: LogosDelivery): Future[Result[void, string]] {.async.} =
    case self.state
    of LifecycleState.Running:
      return ok()
@@ -920,7 +960,7 @@ index 884d8194..b08d656d 100644
    of LifecycleState.Starting:
      return err("cannot start while a start is in progress")
    of LifecycleState.Stopping:
-@@ -304,6 +522,7 @@ proc start*(self: LogosDelivery): Future[Result[void, string]] {.async.} =
+@@ -304,6 +540,7 @@ proc start*(self: LogosDelivery): Future[Result[void, string]] {.async.} =
      self.reliableChannelManager.start().isOkOr:
        return err("failed to start ReliableChannelManager: " & error)
  
@@ -928,7 +968,7 @@ index 884d8194..b08d656d 100644
    startSucceeded = true
    return ok()
  
-@@ -315,8 +534,16 @@ proc stop*(
+@@ -315,8 +552,16 @@ proc stop*(
    ## below the channels are stopped only when one of them runs.
    ## `beforeLayers` runs under the lock, before the first layer stops, so a
    ## start that comes while it runs returns an error.
@@ -947,16 +987,17 @@ index 884d8194..b08d656d 100644
      # After a failed stop the transport can still be up. The state stays
 diff --git a/logos_delivery/messaging/api/pause.nim b/logos_delivery/messaging/api/pause.nim
 deleted file mode 100644
-index 5f8a974e..00000000
+index 3e447454..00000000
 --- a/logos_delivery/messaging/api/pause.nim
 +++ /dev/null
-@@ -1,60 +0,0 @@
+@@ -1,83 +0,0 @@
 -## Messaging layer API — pause and resume of an edge node, for a host whose app
 -## goes to the background and comes back.
 -import results, chronos, chronicles
 -
 -import logos_delivery/messaging/messaging_client
 -import logos_delivery/waku/api/edge_pause
+-import logos_delivery/waku/api/events/node_events
 -
 -logScope:
 -  topics = "messaging pause"
@@ -967,21 +1008,35 @@ index 5f8a974e..00000000
 -
 -proc pauseAfter(
 -    self: MessagingClient, delay: Duration
--) {.async: (raises: [CancelledError]).} =
+-): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
 -  await sleepAsync(delay)
 -  # noCancel: a `resume` that comes now waits for the whole pause, then ends it.
 -  (await noCancel self.waku.pause()).isOkOr:
--    error "Failed to pause the node", error = error
+-    if delay > ZeroDuration:
+-      # The host's pause call returned long ago, so the event is its only notice.
+-      error "Failed to pause the node", error = error
+-      EventNodeError.emit(
+-        self.brokerCtx,
+-        NodeErrorKind.PauseFailed,
+-        "could not pause the node: " & error,
+-        @[("disconnectAfterMs", $delay.milliseconds)],
+-      )
+-    return err("could not disconnect the paused node: " & error)
+-  return ok()
 -
 -proc pause*(
 -    self: MessagingClient, disconnectAfter = DefaultPauseDisconnectDelay
--): Result[void, string] =
+-): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
 -  ## Tells an edge node that its host needs no live messages for now. After
 -  ## `disconnectAfter` the node drops its filter subscriptions and closes every
 -  ## connection, so that its traffic no longer wakes the device. From then on
 -  ## it receives nothing, and a send is not delivered. A `resume` before
 -  ## `disconnectAfter` ends leaves the node untouched. A no-op on a node whose
 -  ## pause is under way.
+-  ##
+-  ## With no delay it returns once the node is disconnected, with the outcome
+-  ## of the disconnect. With a delay it returns at once; a disconnect that
+-  ## fails later is an `EventNodeError` of kind `PauseFailed`.
 -  ?self.checkApiAvailability()
 -  if not self.waku.isEdge():
 -    return err("could not pause: only an edge node can be paused")
@@ -990,8 +1045,16 @@ index 5f8a974e..00000000
 -  if not self.pauseFut.isNil():
 -    return ok()
 -
--  self.pauseFut = self.pauseAfter(disconnectAfter)
--  return ok()
+-  let pauseFut = self.pauseAfter(disconnectAfter)
+-  self.pauseFut = pauseFut
+-  if disconnectAfter > ZeroDuration:
+-    return ok()
+-
+-  # join: a `resume` that cancels the pause does not cancel this call.
+-  await pauseFut.join()
+-  if pauseFut.cancelled():
+-    return ok()
+-  return await pauseFut
 -
 -proc resume*(self: MessagingClient): Future[Result[void, string]] {.async.} =
 -  ## Ends a pause: the node dials again and subscribes its content topics
@@ -1284,14 +1347,14 @@ index aa50cf2c..d1328814 100644
    for handle in [self.retryLoopHandle, self.storeValidationHandle]:
      if not handle.isNil():
 diff --git a/logos_delivery/messaging/messaging_client.nim b/logos_delivery/messaging/messaging_client.nim
-index 2a474ef5..fb102ad1 100644
+index ef4e44f9..fb102ad1 100644
 --- a/logos_delivery/messaging/messaging_client.nim
 +++ b/logos_delivery/messaging/messaging_client.nim
 @@ -27,10 +27,6 @@ type MessagingClient* = ref object
    started*: bool
      ## `start` sets it last and `stop` clears it first. `checkApiAvailability` reads it.
    stopping*: bool ## True while `stop` runs.
--  pauseFut*: Future[void].Raising([CancelledError])
+-  pauseFut*: Future[Result[void, string]].Raising([CancelledError])
 -    ## The pause of an edge node: its wait, then its teardown. Set from `pause`
 -    ## until `resume` or `stop`; `nil` otherwise.
 -  resuming*: bool ## True while `resume` waits for a pause that is under way.
@@ -1430,6 +1493,21 @@ index f2275689..00000000
 -    return err("could not resume the filter subscriptions: " & error)
 -
 -  return ok()
+diff --git a/logos_delivery/waku/api/events/node_events.nim b/logos_delivery/waku/api/events/node_events.nim
+index 21aca1ab..4ee1fc2d 100644
+--- a/logos_delivery/waku/api/events/node_events.nim
++++ b/logos_delivery/waku/api/events/node_events.nim
+@@ -6,8 +6,8 @@ type NodeErrorKind* {.pure.} = enum
+   ## More peers share one IP than the IP colocation limit allows; the oldest
+   ## of them are disconnected.
+   IpColocationLimitExceeded
+-  ## A pause could not disconnect the node after its delay. It still dials no
+-  ## peer and runs no filter subscription, until `resume`.
++  ## A delayed pause failed to checkpoint local persistence after disconnecting.
++  ## The node stays paused until `resume` or `stop`, and `pause` retries the flush.
+   PauseFailed
+ 
+ # Errors the node reports to the application. A new error is a new
 diff --git a/logos_delivery/waku/api/filter.nim b/logos_delivery/waku/api/filter.nim
 index 4305aceb..d0a94acc 100644
 --- a/logos_delivery/waku/api/filter.nim
@@ -2603,7 +2681,7 @@ index 1f6fd0e7..76909296 100644
    return ok()
  
 diff --git a/tests/api/test_api_receive.nim b/tests/api/test_api_receive.nim
-index 594d0ed0..cfda7f56 100644
+index 78e1edb9..c3ff0884 100644
 --- a/tests/api/test_api_receive.nim
 +++ b/tests/api/test_api_receive.nim
 @@ -1,8 +1,10 @@
@@ -2642,7 +2720,15 @@ index 594d0ed0..cfda7f56 100644
  import logos_delivery/api/conf/modes
  import logos_delivery/api/conf/logos_delivery_conf
  from logos_delivery/waku/waku_store/common import
-@@ -40,6 +52,34 @@ import
+@@ -32,6 +44,7 @@ import
+     node/peer_manager,
+     node/subscription_manager,
+     api/events/health_events,
++    api/events/node_events,
+     api/events/peer_events,
+     waku_relay/protocol,
+     waku_archive,
+@@ -40,6 +53,34 @@ import
  import tools/confutils/cli_args
  import logos_delivery/api/conf/messaging_conf
  
@@ -2677,7 +2763,7 @@ index 594d0ed0..cfda7f56 100644
  const TestTimeout = FUTURE_TIMEOUT_LONG ## the longest wait for an expected event
  const IdleTimeout = FUTURE_TIMEOUT_LONG ## the longest wait for an idle worker
  const ChildTimeout = chronos.seconds(60)
-@@ -978,11 +1018,23 @@ suite "Messaging API, Receive Service (backfill)":
+@@ -978,11 +1019,23 @@ suite "Messaging API, Receive Service (backfill)":
      check events.receivedSources == @[MessageSource.History]
  
    asyncTest "Edge: a pause disconnects the node, and a resume fills its gap":
@@ -2703,7 +2789,7 @@ index 594d0ed0..cfda7f56 100644
        messaging = requiredAnonymity(),
        mode = LogosDeliveryMode.Edge,
        remoteFilter = true,
-@@ -996,34 +1048,185 @@ suite "Messaging API, Receive Service (backfill)":
+@@ -996,34 +1049,221 @@ suite "Messaging API, Receive Service (backfill)":
      await node.connectToNodes(@[net.storeNodePeerInfo])
      await net.waitForFilterSubscriptionHealth(healthy = true)
      check await net.caughtUp()
@@ -2718,7 +2804,7 @@ index 594d0ed0..cfda7f56 100644
  
 +    let listenAddrsBeforePause = node.switch.peerInfo.listenAddrs
      let offline = net.waitForFilterSubscriptionHealth(healthy = false)
--    client.pause(disconnectAfter = ZeroDuration).expect("pause")
+-    (await client.pause(disconnectAfter = ZeroDuration)).expect("pause")
 +    let firstPause = await net.subscriber.pause(disconnectAfter = ZeroDuration)
 +    check firstPause.isOk()
 +    # Outage persistence is flushed to SQLite before pause(0) returns.
@@ -2726,7 +2812,7 @@ index 594d0ed0..cfda7f56 100644
 +    check flushedRecords.getOrDefault((TestShard, topic)).state ==
 +      TopicRecordState.Offline
      # A second pause is a no-op.
--    client.pause(disconnectAfter = ZeroDuration).expect("second pause")
+-    (await client.pause(disconnectAfter = ZeroDuration)).expect("second pause")
 +    let secondPause = await net.subscriber.pause(disconnectAfter = ZeroDuration)
 +    check secondPause.isOk()
      await offline
@@ -2868,13 +2954,48 @@ index 594d0ed0..cfda7f56 100644
 +      beginRes.isOk()
 +      readRes.isOk()
 +
-+    let failedPause = await net.subscriber.pause(disconnectAfter = ZeroDuration)
-+    let retryBlockedPause = await net.subscriber.pause(disconnectAfter = ZeroDuration)
++    let subscriberBrokerCtx = net.subscriber.waku.brokerCtx
++    var pauseErrors: seq[EventNodeError]
++    var nodeErrorListener = EventNodeError
++      .listen(
++        subscriberBrokerCtx,
++        proc(evt: EventNodeError) {.async: (raises: []).} =
++          if evt.kind == NodeErrorKind.PauseFailed:
++            pauseErrors.add(evt)
++        ,
++      )
++      .expect("listen EventNodeError")
++    defer:
++      let listener = nodeErrorListener
++      nodeErrorListener.reset()
++      await EventNodeError.dropListener(subscriberBrokerCtx, listener)
++
++    let delayedFromRunning =
++      await net.subscriber.pause(disconnectAfter = chronos.milliseconds(15))
++    check delayedFromRunning.isOk()
++    checkUntilTimeout:
++      pauseErrors.len == 1
 +    check:
-+      failedPause.isErr()
-+      retryBlockedPause.isErr()
++      pauseErrors.anyIt(
++        it.details == @[("disconnectAfterMs", "15")] and "could not pause:" in it.message
++      )
 +      net.subscriber.lifecycleState == LifecycleState.Paused
 +      not net.subscriber.pauseFlushed
++
++    let retryBlockedPause = await net.subscriber.pause(disconnectAfter = ZeroDuration)
++    check:
++      retryBlockedPause.isErr()
++      pauseErrors.len == 1
++      not net.subscriber.pauseFlushed
++
++    let delayedRetryPause =
++      await net.subscriber.pause(disconnectAfter = chronos.milliseconds(25))
++    check delayedRetryPause.isOk()
++    checkUntilTimeout:
++      pauseErrors.len == 2
++    check pauseErrors.anyIt(
++      it.details == @[("disconnectAfterMs", "25")] and "could not pause:" in it.message
++    )
 +
 +    let commitRes = readerDb.query("COMMIT;", NoopRowHandler)
 +    check commitRes.isOk()
@@ -2885,6 +3006,7 @@ index 594d0ed0..cfda7f56 100644
 +    check:
 +      retryUnblockedPause.isOk()
 +      net.subscriber.pauseFlushed
++      pauseErrors.len == 2
 +
 +    # Unsubscribing while paused persists on clean stop even before backfill start.
 +    client.recvService.backfill.started = false
@@ -2901,7 +3023,7 @@ index 594d0ed0..cfda7f56 100644
      let topic = ContentTopic("/waku/2/recv-edge-pause-delay/proto")
      let net = await setupNetwork(
        topic,
-@@ -1031,6 +1234,38 @@ suite "Messaging API, Receive Service (backfill)":
+@@ -1031,6 +1271,38 @@ suite "Messaging API, Receive Service (backfill)":
        mode = LogosDeliveryMode.Edge,
        remoteFilter = true,
      )
@@ -2940,11 +3062,11 @@ index 594d0ed0..cfda7f56 100644
      defer:
        await net.teardown()
      let client = net.subscriber.messagingClient
-@@ -1038,22 +1273,556 @@ suite "Messaging API, Receive Service (backfill)":
+@@ -1038,22 +1310,556 @@ suite "Messaging API, Receive Service (backfill)":
      await node.connectToNodes(@[net.storeNodePeerInfo])
      await net.waitForFilterSubscriptionHealth(healthy = true)
  
--    client.pause(disconnectAfter = 1.hours).expect("pause")
+-    (await client.pause(disconnectAfter = 1.hours)).expect("pause")
 -    (await client.resume()).expect("resume")
 +    # Shortening a pending delayed pause replaces the longer timer.
 +    let longDelay = await net.subscriber.pause(disconnectAfter = 1.hours)
@@ -3479,7 +3601,7 @@ index 594d0ed0..cfda7f56 100644
      defer:
        await net.teardown()
  
--    let paused = net.subscriber.messagingClient.pause()
+-    let paused = await net.subscriber.messagingClient.pause()
 +    let paused = await net.subscriber.pause()
      check paused.isErr()
      check paused.error.contains("only an edge node can be paused")
