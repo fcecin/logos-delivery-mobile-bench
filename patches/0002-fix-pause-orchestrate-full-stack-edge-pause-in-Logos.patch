@@ -1,4 +1,4 @@
-From 74e4679afda2da95e6570e5f4d53361cd29e5c4b Mon Sep 17 00:00:00 2001
+From e1f73a0f8c007077a57d4d34d1752aa78ac50eca Mon Sep 17 00:00:00 2001
 From: Fabiana Cecin <fabiana@waku.org>
 Date: Tue, 29 Dec 2026 17:12:00 -0300
 Subject: [PATCH 2/3] fix(pause): orchestrate full-stack edge pause in
@@ -1525,7 +1525,7 @@ index e1805031..36518be4 100644
      hm.node.wakuRelay.removeObserver(hm.relayObserver)
      hm.relayObserver = nil
 diff --git a/logos_delivery/waku/node/subscription_manager.nim b/logos_delivery/waku/node/subscription_manager.nim
-index 9d3f91c1..c1ea40be 100644
+index 35af0820..708db1c7 100644
 --- a/logos_delivery/waku/node/subscription_manager.nim
 +++ b/logos_delivery/waku/node/subscription_manager.nim
 @@ -8,6 +8,7 @@ import
@@ -1581,7 +1581,7 @@ index 9d3f91c1..c1ea40be 100644
                self.syncFilterDeltas(peer, shard, addedTopics, removedTopics)
              )
  
-@@ -924,6 +929,10 @@ proc stopEdgeFilterLoops*(self: SubscriptionManager) {.async: (raises: []).} =
+@@ -926,6 +931,10 @@ proc stopEdgeFilterLoops*(self: SubscriptionManager) {.async: (raises: []).} =
  
    # Snapshot pending futures before awaiting so unsubscribe stays safe.
    var pending: seq[Future[void]]
@@ -1592,7 +1592,7 @@ index 9d3f91c1..c1ea40be 100644
    for state in self.edgeFilterSubStates.mvalues:
      for fut in state.pending:
        if not fut.finished:
-@@ -999,20 +1008,3 @@ proc stop*(self: SubscriptionManager) {.async: (raises: []).} =
+@@ -1001,20 +1010,3 @@ proc stop*(self: SubscriptionManager) {.async: (raises: []).} =
    if self.ownsEdgeFilterPeerCountProvider:
      RequestEdgeFilterPeerCount.clearProvider(self.node.brokerCtx)
      self.ownsEdgeFilterPeerCountProvider = false
@@ -1614,7 +1614,7 @@ index 9d3f91c1..c1ea40be 100644
 -  self.edgeFilterWakeup.fire()
 -  return ok()
 diff --git a/logos_delivery/waku/node/waku_node.nim b/logos_delivery/waku/node/waku_node.nim
-index 1d2334d1..f89ad1c0 100644
+index 4275b8cc..3e4c9097 100644
 --- a/logos_delivery/waku/node/waku_node.nim
 +++ b/logos_delivery/waku/node/waku_node.nim
 @@ -246,6 +246,8 @@ type

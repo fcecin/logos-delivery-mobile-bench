@@ -1,4 +1,4 @@
-From 4cfcf277b9eb0b3e51d5d57aa28c7f80e67dccce Mon Sep 17 00:00:00 2001
+From b4d92a6461dd8eb2741c72151d7ee660dd4f329a Mon Sep 17 00:00:00 2001
 From: Fabiana Cecin <fabiana@waku.org>
 Date: Tue, 29 Dec 2026 17:12:00 -0300
 Subject: [PATCH 3/3] feat(pause): add wire-quiet keepReceiving mode on
@@ -29,14 +29,14 @@ Subject: [PATCH 3/3] feat(pause): add wire-quiet keepReceiving mode on
  .../node/health_monitor/online_monitor.nim    |  22 +
  .../waku/node/peer_manager/peer_manager.nim   |  13 +
  .../waku/node/subscription_manager.nim        | 648 +++++++++++++++---
- logos_delivery/waku/node/waku_node.nim        | 193 +++++-
+ logos_delivery/waku/node/waku_node.nim        | 194 +++++-
  .../waku/node/waku_node/peer_exchange.nim     |   3 +
  logos_delivery/waku/waku.nim                  | 271 +++++++-
  .../waku/waku_rendezvous/client.nim           |   8 +-
  tests/api/test_api_receive.nim                | 179 ++++-
  tests/api/test_api_subscription.nim           | 320 ++++++++-
  tests/ffi/test_messaging_api.nim              |   9 +-
- 27 files changed, 1975 insertions(+), 258 deletions(-)
+ 27 files changed, 1975 insertions(+), 259 deletions(-)
  create mode 100644 logos_delivery/waku/node/boot_time_sleep.nim
 
 diff --git a/library/README.md b/library/README.md
@@ -746,7 +746,7 @@ index 7aab9f7e..f7614c52 100644
      let numPeersRecv = (await self.node.fetchPeerExchangePeers(numPeers)).valueOr:
        return err("failed peer exchange: " & $error)
 diff --git a/logos_delivery/waku/api/publish.nim b/logos_delivery/waku/api/publish.nim
-index 4484736b..db0ff3d5 100644
+index 4484736b..553b7abe 100644
 --- a/logos_delivery/waku/api/publish.nim
 +++ b/logos_delivery/waku/api/publish.nim
 @@ -132,7 +132,7 @@ proc mixReady*(self: Waku): bool =
@@ -754,7 +754,7 @@ index 4484736b..db0ff3d5 100644
    ## `mixLightpushPublishToAny` selects the exit and reports SERVICE_NOT_AVAILABLE
    ## when it finds none.
 -  if self.isEdgePaused():
-+  if self.isEdgePaused() or self.node.wakuMix.isNil() or not self.node.wakuMix.started:
++  if self.isEdgePaused() or self.isKeepReceivingPaused():
      return false
    return self.node.mixUnusable() == MixUnusable.None
  
@@ -1194,7 +1194,7 @@ index 96ad84f1..3d64336c 100644
 +    procCall Dialer(self).dial(peerId, self.orderDialAddrs(addrs), protos, forceDial)
    return await self.finishStreamBeforeAbort(dial)
 diff --git a/logos_delivery/waku/node/health_monitor/node_health_monitor.nim b/logos_delivery/waku/node/health_monitor/node_health_monitor.nim
-index 36518be4..24ad9ce9 100644
+index 36518be4..c1054f47 100644
 --- a/logos_delivery/waku/node/health_monitor/node_health_monitor.nim
 +++ b/logos_delivery/waku/node/health_monitor/node_health_monitor.nim
 @@ -69,6 +69,7 @@ type NodeHealthMonitor* = ref object
@@ -1219,7 +1219,7 @@ index 36518be4..24ad9ce9 100644
  proc getMixHealth(hm: NodeHealthMonitor): ProtocolHealth =
    var p = ProtocolHealth.init(WakuProtocol.MixProtocol)
 -  if hm.paused and not isNil(hm.node.wakuMix):
-+  if not isNil(hm.node.wakuMix) and (hm.paused or not hm.node.wakuMix.started):
++  if (hm.paused or hm.loopsPaused) and not isNil(hm.node.wakuMix):
      hm.strength[WakuProtocol.MixProtocol] = 0
      return p.notReady("Node is paused")
    hm.strength[WakuProtocol.MixProtocol] = hm.node.getMixNodePoolSize()
@@ -1387,7 +1387,7 @@ index b3a3288d..02b7cf6f 100644
    pm.started = false
    if not pm.relayConnectivityHandle.isNil():
 diff --git a/logos_delivery/waku/node/subscription_manager.nim b/logos_delivery/waku/node/subscription_manager.nim
-index c1ea40be..36900309 100644
+index 708db1c7..24765eb4 100644
 --- a/logos_delivery/waku/node/subscription_manager.nim
 +++ b/logos_delivery/waku/node/subscription_manager.nim
 @@ -1,6 +1,6 @@
@@ -1869,9 +1869,9 @@ index c1ea40be..36900309 100644
    ## Start the edge filter orchestration loops.
 +  ## `periodicLoops` is true by default.
    ## Caller must ensure this is only called in edge mode (relay nil, filter client present).
-   self.peerEventListener = WakuPeerEvent.listen(
-     self.node.brokerCtx,
-@@ -899,19 +1031,23 @@ proc startEdgeFilterLoops(self: SubscriptionManager): Result[void, string] =
+   if not isNil(self.edgeFilterSubLoopFut):
+     return ok()
+@@ -901,19 +1033,23 @@ proc startEdgeFilterLoops(self: SubscriptionManager): Result[void, string] =
            state.peers.keepItIf(it.peerId != evt.peerId)
            if state.peers.len < oldLen:
              self.updateShardHealth(shard, state)
@@ -1901,7 +1901,7 @@ index c1ea40be..36900309 100644
    return ok()
  
  proc stopEdgeFilterLoops*(self: SubscriptionManager) {.async: (raises: []).} =
-@@ -920,13 +1056,27 @@ proc stopEdgeFilterLoops*(self: SubscriptionManager) {.async: (raises: []).} =
+@@ -922,13 +1058,27 @@ proc stopEdgeFilterLoops*(self: SubscriptionManager) {.async: (raises: []).} =
      # Not started, or stopped already.
      return
  
@@ -1930,7 +1930,7 @@ index c1ea40be..36900309 100644
    # Snapshot pending futures before awaiting so unsubscribe stays safe.
    var pending: seq[Future[void]]
    for fut in self.pendingFilterOps:
-@@ -951,12 +1101,288 @@ proc stopEdgeFilterLoops*(self: SubscriptionManager) {.async: (raises: []).} =
+@@ -953,12 +1103,288 @@ proc stopEdgeFilterLoops*(self: SubscriptionManager) {.async: (raises: []).} =
      state.failedPeers.clear()
      state.staticFilterPeerTries = 0
      self.updateShardHealth(shard, state)
@@ -2220,7 +2220,7 @@ index c1ea40be..36900309 100644
    if not self.ownsEdgeShardHealthProvider:
      let edgeShardHealthRes = RequestEdgeShardHealth.setProvider(
        self.node.brokerCtx,
-@@ -990,7 +1416,7 @@ proc start*(self: SubscriptionManager): Result[void, string] =
+@@ -992,7 +1418,7 @@ proc start*(self: SubscriptionManager): Result[void, string] =
    # AND the filter client is mounted (otherwise the loops have nothing
    # to talk to and just spam "filter client is nil" warnings).
    if self.node.wakuRelay.isNil() and not self.node.wakuFilterClient.isNil():
@@ -2230,7 +2230,7 @@ index c1ea40be..36900309 100644
    return ok()
  
 diff --git a/logos_delivery/waku/node/waku_node.nim b/logos_delivery/waku/node/waku_node.nim
-index f89ad1c0..03bbc2da 100644
+index 3e4c9097..dc665320 100644
 --- a/logos_delivery/waku/node/waku_node.nim
 +++ b/logos_delivery/waku/node/waku_node.nim
 @@ -17,6 +17,7 @@ import
@@ -2303,7 +2303,7 @@ index f89ad1c0..03bbc2da 100644
  
    logos_delivery_version.set(1, labelValues = [git_version])
    info "Starting Waku node", version = git_version
-@@ -1290,11 +1320,13 @@ proc start*(node: WakuNode) {.async.} =
+@@ -1291,11 +1321,13 @@ proc start*(node: WakuNode) {.async.} =
        await noCancel node.stopTransport()
  
    node.switch.resumeDials()
@@ -2319,16 +2319,18 @@ index f89ad1c0..03bbc2da 100644
      await node.wakuRendezvousClient.start()
  
    if not node.wakuArchive.isNil():
-@@ -1332,19 +1364,26 @@ proc start*(node: WakuNode) {.async.} =
+@@ -1344,20 +1376,27 @@ proc start*(node: WakuNode) {.async.} =
    node.copyCommittedAddresses()
    info "Announced addresses resolved", addrs = $node.announcedAddresses
  
 -  # Reconnect to known relay peers in the background; it waits a prune backoff
 -  # and must not block startup.
--  node.relayReconnectFut = node.reconnectRelayPeers()
+-  if node.relayReconnectFut.isNil() or node.relayReconnectFut.finished():
+-    node.relayReconnectFut = node.reconnectRelayPeers()
 +  if periodicLoops:
 +    # Reconnect to known relay peers in the background without blocking startup.
-+    node.relayReconnectFut = node.reconnectRelayPeers()
++    if node.relayReconnectFut.isNil() or node.relayReconnectFut.finished():
++      node.relayReconnectFut = node.reconnectRelayPeers()
  
 -  # Resume the mix node names that a stop left without an answer.
 -  if not node.mixNodeResolution.isNil() and node.mixNodeResolution.cancelled():
@@ -2355,7 +2357,7 @@ index f89ad1c0..03bbc2da 100644
  
    if not node.wakuFilterClient.isNil() and not node.filterPushHandlerRegistered:
      node.wakuFilterClient.registerPushHandler(
-@@ -1355,10 +1394,11 @@ proc start*(node: WakuNode) {.async.} =
+@@ -1368,10 +1407,10 @@ proc start*(node: WakuNode) {.async.} =
  
    node.startProvidersAndListeners()
  
@@ -2364,22 +2366,21 @@ index f89ad1c0..03bbc2da 100644
 +  node.subscriptionManager.start(periodicLoops = periodicLoops).isOkOr:
 +    error "Failed to start subscription manager", error = error
  
--  if node.rlnPlugin.isSome() and not node.rlnPlugin.get().resume.isNil():
-+  if periodicLoops and node.rlnPlugin.isSome() and
-+      not node.rlnPlugin.get().resume.isNil():
+-  if not alreadyRunning and node.rlnPlugin.isSome() and
++  if not alreadyRunning and periodicLoops and node.rlnPlugin.isSome() and
+       not node.rlnPlugin.get().resume.isNil():
      node.rlnPlugin.get().resume()
  
-   startComplete = true
-@@ -1407,7 +1447,7 @@ proc stopTransportInternal(node: WakuNode) {.async.} =
+@@ -1421,7 +1460,7 @@ proc stopTransportInternal(node: WakuNode) {.async.} =
  
    for discovery in node.discoveries:
      (await discovery.stopDiscovery()).isOkOr:
 -      error "failed to stop discovery backend", error = error
 +      error "Failed to stop discovery backend", error = error
  
-   if node.rlnPlugin.isSome() and not node.rlnPlugin.get().pause.isNil():
-     await node.rlnPlugin.get().pause()
-@@ -1417,6 +1457,16 @@ proc stopTransportInternal(node: WakuNode) {.async.} =
+   if wasTransportActive and node.rlnPlugin.isSome() and
+       not node.rlnPlugin.get().pause.isNil():
+@@ -1432,6 +1471,16 @@ proc stopTransportInternal(node: WakuNode) {.async.} =
  
    await node.switch.waitAbortedDials()
  
@@ -2396,7 +2397,7 @@ index f89ad1c0..03bbc2da 100644
    ## NOTE: This will dispatch gossipsub stop to the WakuRelay.stop method override
    if node.switchStarted:
      await node.switch.stop()
-@@ -1446,6 +1496,113 @@ proc stopTransportInternal(node: WakuNode) {.async.} =
+@@ -1461,6 +1510,113 @@ proc stopTransportInternal(node: WakuNode) {.async.} =
    node.explicitAnnounced = @[]
    node.enrLearnedEndpoint = Opt.none(DiscoveryEndpoint)
  

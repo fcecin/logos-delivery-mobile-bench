@@ -1,4 +1,4 @@
-From b5521611ecc1438c4d2fc59555e2d5d1bf6da8c6 Mon Sep 17 00:00:00 2001
+From e6fac0dab8ec500631900fc1139a84bd20e64817 Mon Sep 17 00:00:00 2001
 From: Fabiana Cecin <fabiana@waku.org>
 Date: Tue, 29 Dec 2026 17:11:59 -0300
 Subject: [PATCH 1/3] fix(waku): make transport stop, RPC cancel, RLN, and
@@ -25,9 +25,9 @@ Subject: [PATCH 1/3] fix(waku): make transport stop, RPC cancel, RLN, and
  .../waku/node/peer_manager/peer_manager.nim   |  88 ++++-
  .../peer_manager/peer_store/peer_storage.nim  |   3 +
  .../peer_store/waku_peer_storage.nim          |  23 ++
- .../waku/node/subscription_manager.nim        |  84 ++--
+ .../waku/node/subscription_manager.nim        |  86 +++--
  logos_delivery/waku/node/waku_metrics.nim     |  85 ++--
- logos_delivery/waku/node/waku_node.nim        | 174 +++++++--
+ logos_delivery/waku/node/waku_node.nim        | 191 +++++++--
  .../waku/node/waku_node/peer_exchange.nim     |   2 +-
  logos_delivery/waku/node/waku_node/relay.nim  |  26 +-
  .../waku/persistency/backend_comm.nim         |   2 +
@@ -53,7 +53,7 @@ Subject: [PATCH 1/3] fix(waku): make transport stop, RPC cancel, RLN, and
  .../test_external_service_discovery.nim       |  72 ++++
  tests/waku_discv5/test_waku_discv5.nim        |  35 ++
  tests/waku_kademlia/test_waku_kademlia.nim    |  16 +
- 44 files changed, 1994 insertions(+), 383 deletions(-)
+ 44 files changed, 2012 insertions(+), 384 deletions(-)
 
 diff --git a/logos_delivery/waku/api/events/health_events.nim b/logos_delivery/waku/api/events/health_events.nim
 index a17fe14a..81c65fb2 100644
@@ -1165,7 +1165,7 @@ index cd21029a..4976d73c 100644
    ## Closes the database.
    db.replaceStmt.finalize()
 diff --git a/logos_delivery/waku/node/subscription_manager.nim b/logos_delivery/waku/node/subscription_manager.nim
-index 22e713b1..9d3f91c1 100644
+index 22e713b1..35af0820 100644
 --- a/logos_delivery/waku/node/subscription_manager.nim
 +++ b/logos_delivery/waku/node/subscription_manager.nim
 @@ -232,6 +232,8 @@ proc unsubscribeShard*(
@@ -1206,7 +1206,16 @@ index 22e713b1..9d3f91c1 100644
  
          if shard notin newSynced:
            shardsToDelete.add(shard)
-@@ -896,12 +904,15 @@ proc startEdgeFilterLoops(self: SubscriptionManager): Result[void, string] =
+@@ -874,6 +882,8 @@ proc edgeFilterSubLoop(self: SubscriptionManager) {.async.} =
+ proc startEdgeFilterLoops(self: SubscriptionManager): Result[void, string] =
+   ## Start the edge filter orchestration loops.
+   ## Caller must ensure this is only called in edge mode (relay nil, filter client present).
++  if not isNil(self.edgeFilterSubLoopFut):
++    return ok()
+   self.peerEventListener = WakuPeerEvent.listen(
+     self.node.brokerCtx,
+     proc(evt: WakuPeerEvent) {.async: (raises: []), gcsafe.} =
+@@ -896,12 +906,15 @@ proc startEdgeFilterLoops(self: SubscriptionManager): Result[void, string] =
  
    self.edgeFilterSubLoopFut = self.edgeFilterSubLoop()
    self.edgeFilterConnectionLoopFut = self.edgeFilterConnectionLoop()
@@ -1224,7 +1233,7 @@ index 22e713b1..9d3f91c1 100644
      return
  
    await self.edgeFilterSubLoopFut.cancelAndWait()
-@@ -911,10 +922,15 @@ proc stopEdgeFilterLoops(self: SubscriptionManager) {.async: (raises: []).} =
+@@ -911,10 +924,15 @@ proc stopEdgeFilterLoops(self: SubscriptionManager) {.async: (raises: []).} =
      await self.edgeFilterConnectionLoopFut.cancelAndWait()
      self.edgeFilterConnectionLoopFut = nil
  
@@ -1242,7 +1251,7 @@ index 22e713b1..9d3f91c1 100644
  
    # A stopped edge has no filter peer, so each shard reports UNHEALTHY, as
    # `WakuRelay.stop` does for the relay. A restart tries the configured filter
-@@ -927,35 +943,39 @@ proc stopEdgeFilterLoops(self: SubscriptionManager) {.async: (raises: []).} =
+@@ -927,35 +945,39 @@ proc stopEdgeFilterLoops(self: SubscriptionManager) {.async: (raises: []).} =
      state.staticFilterPeerTries = 0
      self.updateShardHealth(shard, state)
  
@@ -1421,7 +1430,7 @@ index 1a31ee18..ae946c4e 100644
    return ok(started)
  
 diff --git a/logos_delivery/waku/node/waku_node.nim b/logos_delivery/waku/node/waku_node.nim
-index d5db267b..1d2334d1 100644
+index d5db267b..4275b8cc 100644
 --- a/logos_delivery/waku/node/waku_node.nim
 +++ b/logos_delivery/waku/node/waku_node.nim
 @@ -1,7 +1,7 @@
@@ -1522,10 +1531,11 @@ index d5db267b..1d2334d1 100644
  proc start*(node: WakuNode) {.async.} =
    ## Starts a created Waku Node and
    ## all its mounted protocols.
-@@ -1251,31 +1280,51 @@ proc start*(node: WakuNode) {.async.} =
+@@ -1251,31 +1280,63 @@ proc start*(node: WakuNode) {.async.} =
    logos_delivery_version.set(1, labelValues = [git_version])
    info "Starting Waku node", version = git_version
  
++  let alreadyRunning = node.started
 +  node.transportActive = true
 +  var startComplete = false
 +  defer:
@@ -1549,17 +1559,15 @@ index d5db267b..1d2334d1 100644
    node.switch.addressManager.removeMapper(node.baseMapper)
    node.switch.addressManager.addMapper(node.baseMapper, AddrSource.Listen)
  
-+  ## Switch.start overwrites port-0 listenAddrs, so restore them to avoid EADDRINUSE.
++  ## Keep the initial listenAddrs so a restart can fall back to Port(0) if needed.
 +  if node.configuredListenAddrs.len == 0:
 +    node.configuredListenAddrs = node.switch.peerInfo.listenAddrs
-+  else:
-+    node.switch.peerInfo.listenAddrs = node.configuredListenAddrs
 +
    ## Binds the transports, resolves peerInfo.addrs, then starts the protocols.
    ## NOTE: This will dispatch gossipsub start to the WakuRelay.start method override
    node.rlnPluginStopped = false
    node.switchStarted = true
-+  let switchStartFut = node.switch.start()
++  var switchStartFut = node.switch.start()
    try:
 -    await node.switch.start()
 -  except CatchableError as exc:
@@ -1575,6 +1583,19 @@ index d5db267b..1d2334d1 100644
 +    node.switch.abortDials()
 +    await noCancel switchStartFut.join()
      raise exc
++  if switchStartFut.failed() and
++      node.switch.peerInfo.listenAddrs != node.configuredListenAddrs:
++    ## Rebinding a prior ephemeral port failed; fall back to the configured Port(0).
++    node.switch.peerInfo.listenAddrs = node.configuredListenAddrs
++    node.switch.addressManager.removeMapper(node.baseMapper)
++    node.switch.addressManager.addMapper(node.baseMapper, AddrSource.Listen)
++    switchStartFut = node.switch.start()
++    try:
++      await switchStartFut.join()
++    except CancelledError as exc:
++      node.switch.abortDials()
++      await noCancel switchStartFut.join()
++      raise exc
 +  if switchStartFut.failed():
 +    raise switchStartFut.error()
 +  if switchStartFut.cancelled():
@@ -1582,7 +1603,17 @@ index d5db267b..1d2334d1 100644
  
    ## Copy again: the observer skips an unchanged restart.
    node.copyCommittedAddresses()
-@@ -1292,32 +1341,52 @@ proc start*(node: WakuNode) {.async.} =
+@@ -1283,7 +1344,8 @@ proc start*(node: WakuNode) {.async.} =
+ 
+   # Reconnect to known relay peers in the background; it waits a prune backoff
+   # and must not block startup.
+-  node.relayReconnectFut = node.reconnectRelayPeers()
++  if node.relayReconnectFut.isNil() or node.relayReconnectFut.finished():
++    node.relayReconnectFut = node.reconnectRelayPeers()
+ 
+   # Resume the mix node names that a stop left without an answer.
+   if not node.mixNodeResolution.isNil() and node.mixNodeResolution.cancelled():
+@@ -1292,32 +1354,52 @@ proc start*(node: WakuNode) {.async.} =
    node.started = true
  
    for discovery in node.discoveries:
@@ -1603,7 +1634,8 @@ index d5db267b..1d2334d1 100644
    node.subscriptionManager.start().isOkOr:
      error "failed to start subscription manager", error = error
  
-+  if node.rlnPlugin.isSome() and not node.rlnPlugin.get().resume.isNil():
++  if not alreadyRunning and node.rlnPlugin.isSome() and
++      not node.rlnPlugin.get().resume.isNil():
 +    node.rlnPlugin.get().resume()
 +
 +  startComplete = true
@@ -1614,8 +1646,7 @@ index d5db267b..1d2334d1 100644
 +proc stopTransportInternal(node: WakuNode) {.async.} =
 +  ## Stops network I/O, discovery, background loops, and RLN RPC.
 +  ## Keeps `node.started` untouched so `stop()` can clear it only after full teardown.
-+  if not node.transportActive:
-+    return
++  let wasTransportActive = node.transportActive
 +
 +  ## Refuse new dials first so loops stopping below do not start fresh dials.
 +  node.switch.abortDials()
@@ -1639,7 +1670,7 @@ index d5db267b..1d2334d1 100644
  
    # Cancel a mix node name lookup that is still pending.
    if not node.mixNodeResolution.isNil():
-@@ -1325,49 +1394,88 @@ proc stop*(node: WakuNode) {.async.} =
+@@ -1325,49 +1407,90 @@ proc stop*(node: WakuNode) {.async.} =
  
    await node.stopRecordAdvertising()
  
@@ -1647,12 +1678,13 @@ index d5db267b..1d2334d1 100644
 +  await node.subscriptionManager.stopEdgeFilterLoops()
  
 -  node.stopProvidersAndListeners()
-+  # TODO: workaround nim-libp2p Switch.stop stops services before ms and conns last.
-+  # Stopping addressManager stops forgetObserver from running NAT mapping.
-+  # Closing conns first unblocks stalled Kademlia RPCs and avoids 5 s Mix drains.
-+  # Stopping wakuMix first prevents ExitLayer from racing HPService unmount.
-+  node.switch.addressManager.stop()
-+  await node.switch.connManager.stop()
++  if wasTransportActive:
++    # TODO: workaround nim-libp2p Switch.stop stops services before ms and conns last.
++    # Stopping addressManager stops forgetObserver from running NAT mapping.
++    # Closing conns first unblocks stalled Kademlia RPCs and avoids 5 s Mix drains.
++    # Stopping wakuMix first prevents ExitLayer from racing HPService unmount.
++    node.switch.addressManager.stop()
++    await node.switch.connManager.stop()
  
    for discovery in node.discoveries:
      (await discovery.stopDiscovery()).isOkOr:
@@ -1661,7 +1693,8 @@ index d5db267b..1d2334d1 100644
 -  ## Protocols stop before the connections close, and one that waits for a dial
 -  ## to a stalled peer would hold the whole switch stop.
 -  node.switch.abortDials()
-+  if node.rlnPlugin.isSome() and not node.rlnPlugin.get().pause.isNil():
++  if wasTransportActive and node.rlnPlugin.isSome() and
++      not node.rlnPlugin.get().pause.isNil():
 +    await node.rlnPlugin.get().pause()
 +
 +  if not node.wakuMix.isNil() and node.wakuMix.started:
