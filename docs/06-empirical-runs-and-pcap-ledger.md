@@ -52,17 +52,16 @@ Across all runs (`s1a`, `s1b`, `s1c`, `s2_doze`, `s3_freeze`), `backfill_sec` me
 
 ## 4. `s4_keep_receiving_heartbeat` Comparison (`runs/06` vs `runs/07`, Android 34 KVM, `discv5 = true`)
 
-| Metric | `06-pr5055-d7a0c347-keep-receiving-android-kvm` (UID `10193`) | `07-final-3pr-stack-android-kvm` (UID `10194`) |
+| Metric | `06-pr5055-d7a0c347-keep-receiving-android-kvm` (UID `10193`) | `07-final-3pr-stack-android-kvm` (`#5075`..`#5077`, UID `10195`) |
 | --- | ---: | ---: |
-| Live Filter push latency during `keepReceiving = true` | `11.2 ms` (`live`) | `10.9 ms` (`live`) |
-| Outbound UID TCP service packets (45 s idle between heartbeats) | `51` | `0` |
-| Outbound UID UDP packets (45 s idle between heartbeats) | `19` | `0` |
-| Outbound UID total packets / bytes (45 s idle) | `70` / `5,601 B` | `0` / `0 B` |
-| `logosdelivery_ctx_heartbeat` latency (healthy 1-peer shard) | `1,075.8 ms` | `61.6 ms` |
-| `logosdelivery_ctx_heartbeat` latency (`404 NOT_FOUND` 300 s TTL expiry) | `1,068.2 ms` | `64.6 ms` |
+| Live Filter push latency during `keepReceiving = true` | `11.2 ms` (`live`) | `20.9 ms` (`live`) |
+| Outbound UID TCP service packets (45 s idle between pings) | `51` | `4` (replying to 1 inbound server probe after `44.84 s` silence) |
+| Outbound UID UDP packets (45 s idle between pings) | `19` | `0` (`0` QUIC, `0` DNS, `0` `discv5`) |
+| Outbound UID total packets / bytes (45 s idle) | `70` / `5,601 B` | `4` / `376 B` (`0` client-initiated) |
+| Post-idle live Filter delivery (`post_idle_live_delivered`) | `true` | `true` |
 | Connected peers after `pause(0, true) -> pause(0, false)` | `1` (no-op) | `0` (disconnected) |
-| `logosdelivery_ctx_heartbeat` return status while silent-paused | `0` (`RET_OK`) | `1` (`RET_ERR`) |
 | Live messages leaked after `pause(0, false)` upgrade | `true` | `false` |
+| Direct `pause(0, false) -> pause(0, true)` wake & live delivery | n/a (`pauseFut != nil` no-op) | `peers = 1`, `wake_live_delivered = true` |
 
 ---
 
